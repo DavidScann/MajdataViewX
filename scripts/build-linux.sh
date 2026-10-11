@@ -300,11 +300,16 @@ cd $BUNDLE_NAME
 - X11 or Wayland session (or Xvfb for headless)
 
 Built automatically by \`scripts/build-linux.sh\`."
+  # Notes go through a file: run() evals its arguments, so backticks in the
+  # notes would be executed as command substitutions otherwise.
+  NOTES_FILE="$(mktemp)"
+  printf '%s\n' "$RELEASE_NOTES" > "$NOTES_FILE"
   run "'$GH_BIN' release create '$VERSION' \
     --repo '$(git -C "$REPO_ROOT" config --get remote.origin.url | sed 's|.*github.com[:/]||;s|\.git$||')' \
     --title 'MajdataX Linux $VERSION' \
-    --notes \"$RELEASE_NOTES\" \
+    --notes-file '$NOTES_FILE' \
     '$ZIP_PATH#${BUNDLE_NAME}.zip'"
+  rm -f "$NOTES_FILE"
 
   log "Release published: $VERSION"
 else
