@@ -85,6 +85,9 @@ namespace MajdataViewX.Managers
             _detailAnim = _songDetail.GetComponent<Animator>();
 
             _emptySprite = Sprite.Create(new Texture2D(1080, 1080), new Rect(0, 0, 1080, 1080), new Vector2(0.5f, 0.5f));
+
+            if (fullscreenBgMaterial == null)
+                Debug.LogWarning("[BgManager] fullscreenBgMaterial is not linked in the scene; fullscreen video background falls back to the default sprite material.");
         }
 
         private void Update()
@@ -93,7 +96,8 @@ namespace MajdataViewX.Managers
             if (videoPipe != null)
             {
                 videoPipe.UpdateFrame();
-                _spriteRender.sprite = videoPipe.Sprite;
+                if (_spriteRender.sprite != videoPipe.Sprite)
+                    _spriteRender.sprite = videoPipe.Sprite;
                 return;
             }
 #endif
@@ -280,7 +284,8 @@ namespace MajdataViewX.Managers
                 if (resizeBg)
                 {
                     gameObject.transform.localScale = new Vector3(FULLSCREEN_SCALE_X, FULLSCREEN_SCALE_X * scale);
-                    _spriteRender.material = fullscreenBgMaterial;
+                    if (fullscreenBgMaterial != null)
+                        _spriteRender.material = fullscreenBgMaterial;
                 }
                 else
                 {
