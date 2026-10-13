@@ -4,6 +4,7 @@ using MajdataViewX.Types;
 using MajdataViewX.Types.Enums;
 using Cimai;
 using System;
+using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using static MajdataViewX.Base.MajCtx;
@@ -18,6 +19,14 @@ namespace MajdataViewX.Managers
             ZString.PrepareUtf16<long>("{0}");
 
         private Utf16ValueStringBuilder outputBuilder = ZString.CreateStringBuilder();
+
+        private sealed class OutputTextCache
+        {
+            public char[] Chars = Array.Empty<char>();
+            public int Count;
+        }
+
+        private readonly Dictionary<TMP_Text, OutputTextCache> outputTextCaches = new();
 
         [SerializeField]
         Color AchievementDudColor;
@@ -520,6 +529,25 @@ namespace MajdataViewX.Managers
         private void SetOutputText(TMP_Text text)
         {
             var chars = outputBuilder.AsArraySegment();
+            if (!outputTextCaches.TryGetValue(text, out var cache))
+            {
+                cache = new OutputTextCache();
+                outputTextCaches.Add(text, cache);
+            }
+
+            // TMP dirties layout and regenerates the text mesh on every
+            // SetCharArray, even for identical content. Most counters only
+            // change on judge events, so skip the call when nothing changed.
+            if (cache.Count == chars.Count &&
+                cache.Chars.AsSpan(0, cache.Count).SequenceEqual(
+                    chars.Array.AsSpan(chars.Offset, chars.Count)))
+                return;
+
+            if (cache.Chars.Length < chars.Count)
+                cache.Chars = new char[Math.Max(chars.Count, cache.Chars.Length * 2)];
+            Array.Copy(chars.Array, chars.Offset, cache.Chars, 0, chars.Count);
+            cache.Count = chars.Count;
+
             text.SetCharArray(chars.Array, chars.Offset, chars.Count);
         }
     }
