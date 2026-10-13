@@ -248,6 +248,7 @@ namespace MajdataViewX.Managers
         public static readonly float4 Ex_Break = new(1f, 0.74509805f, 0.3137255f, 1f);
         public static readonly float4 Ex_Mine = new(0.15294117f, 0.15294117f, 0.15294117f, 1f);
 
+        public const int GuideTextureMaxSize = 256;
         public const float HoldBaseWidth = 1.22f;              // legacy spriteRenderer.size.x
         public const float HoldCapAllowance = 1.4f;            // legacy total sprite height
         public const float HoldCapEach = 58 / 100f;            // 58px / 100PPU
@@ -264,12 +265,6 @@ namespace MajdataViewX.Managers
         public Sprite JudgeText_BPerfect;
         public Sprite FastText;
         public Sprite LateText;
-
-        public Sprite[] TouchBorder_Normal = new Sprite[2];
-        public Sprite[] TouchBorder_Each = new Sprite[2];
-        public Sprite[] TouchBorder_Break = new Sprite[2];
-        public Sprite[] TouchBorder_Mine = new Sprite[2];
-        public Sprite[] TouchBorder_Break_Mine = new Sprite[2];
 
         public Sprite Outline;
 
@@ -395,15 +390,10 @@ namespace MajdataViewX.Managers
             Add(sources, NoteSp.JUST_WIFI_U_BREAK, slideOkPath + "/just_wifi_u_break.png");
             Add(sources, NoteSp.JUST_WIFI_D_BREAK, slideOkPath + "/just_wifi_d_break.png");
 
-            Add(sources, NoteSp.JUDGE_TEXT_0, judgeTextPath + "/judge_text_miss.png");
-            Add(sources, NoteSp.JUDGE_TEXT_1, judgeTextPath + "/judge_text_good.png");
-            Add(sources, NoteSp.JUDGE_TEXT_2, judgeTextPath + "/judge_text_great.png");
-            Add(sources, NoteSp.JUDGE_TEXT_3, judgeTextPath + "/judge_text_perfect.png");
-            Add(sources, NoteSp.JUDGE_TEXT_4, judgeTextPath + "/judge_text_cPerfect.png");
-            Add(sources, NoteSp.JUDGE_TEXT_BREAK, judgeTextPath + "/judge_text_break.png");
-
-            Add(sources, NoteSp.FAST_TEXT, judgeTextPath + "/fast.png");
-            Add(sources, NoteSp.LATE_TEXT, judgeTextPath + "/late.png");
+            // Judge/fast/late sprites are intentionally NOT packed into the
+            // atlas: EffectManager drives them through SpriteRenderers, which
+            // cannot sample the atlas. They are loaded once as standalone
+            // sprites below.
 
             Add(sources, NoteSp.TOUCH, touchPath + "/touch.png");
             Add(sources, NoteSp.TOUCH_EACH, touchPath + "/touch_each.png");
@@ -442,14 +432,14 @@ namespace MajdataViewX.Managers
             Add(sources, NoteSp.TOUCH_HOLD_BORDER_MINE, touchHoldPath + "/touchhold_mine.png");
             Add(sources, NoteSp.TOUCH_HOLD_BORDER_MISS, touchHoldPath + "/touchhold_off.png");
 
-            Add(sources, NoteSp.LINE, noteGuidePath + "/Normal.png");
+            Add(sources, NoteSp.LINE, noteGuidePath + "/Normal.png", GuideTextureMaxSize);
             Add(sources, NoteSp.LINE_EACH, noteGuidePath + "/Each.png");
             Add(sources, NoteSp.LINE_BREAK, noteGuidePath + "/Break.png");
             Add(sources, NoteSp.LINE_STAR, noteGuidePath + "/Slide.png");
             Add(sources, NoteSp.LINE_MINE, noteGuidePath + "/Mine.png");
 
             for (int i = 0; i < 4; i++)
-                Add(sources, NoteSp.EACH_LINE_0.Offset(i), noteGuidePath + "/EachLine" + (i + 1) + ".png");
+                Add(sources, NoteSp.EACH_LINE_0.Offset(i), noteGuidePath + "/EachLine" + (i + 1) + ".png", GuideTextureMaxSize);
 
             Add(sources, NoteSp.HOLD_END, noteGuidePath + "/Hold_End.png");
             Add(sources, NoteSp.HOLD_END_EACH, noteGuidePath + "/Hold_Each_End.png");
@@ -466,17 +456,6 @@ namespace MajdataViewX.Managers
             FastText = TexLoader.LoadSprite(judgeTextPath + "/fast.png");
             LateText = TexLoader.LoadSprite(judgeTextPath + "/late.png");
 
-            TouchBorder_Normal[0] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_border_2.png");
-            TouchBorder_Normal[1] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_border_3.png");
-            TouchBorder_Each[0] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_border_2_each.png");
-            TouchBorder_Each[1] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_border_3_each.png");
-            TouchBorder_Break[0] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_break_border_2.png");
-            TouchBorder_Break[1] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_break_border_3.png");
-            TouchBorder_Mine[0] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_mine_border_2.png");
-            TouchBorder_Mine[1] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_mine_border_3_mine.png");
-            TouchBorder_Break_Mine[0] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_break_mine_border_2.png");
-            TouchBorder_Break_Mine[1] = TexLoader.LoadSprite(touchPath + "/TouchSkins/touch_break_mine_border_3.png");
-
             Outline = TexLoader.LoadSprite(Path.Combine(skinPath, "outline.png"));
 
             BuildAtlas(sources);
@@ -487,9 +466,9 @@ namespace MajdataViewX.Managers
             GetComponent<SpriteRenderer>().sprite = Outline;
         }
 
-        private void Add(List<(string path, int index, Texture2D tex)> list, NoteSp index, string path)
+        private void Add(List<(string path, int index, Texture2D tex)> list, NoteSp index, string path, int maxDimension = 0)
         {
-            var tex = TexLoader.LoadTexture(path);
+            var tex = TexLoader.LoadTexture(path, maxDimension);
             list.Add((path, (int)index, tex));
         }
 
@@ -502,7 +481,8 @@ namespace MajdataViewX.Managers
             if (Uvs.IsCreated) Uvs.Dispose();
             if (Atlas != null) Destroy(Atlas);
             Uvs = new NativeArray<float4>(COUNT, Allocator.Persistent);
-            Atlas = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            Atlas = new Texture2D(2, 2, TextureFormat.RGBA32, true);
+            Atlas.filterMode = FilterMode.Trilinear;
 
             var textures = new Texture2D[sources.Count];
             for (var i = 0; i < sources.Count; i++)
@@ -512,7 +492,7 @@ namespace MajdataViewX.Managers
             {
                 var rects = Atlas.PackTextures(
                     textures,
-                    padding: 0,
+                    padding: 4,
                     maximumAtlasSize: maxAtlasSize,
                     makeNoLongerReadable: true);
                 if (rects == null || rects.Length != sources.Count)
@@ -531,6 +511,10 @@ namespace MajdataViewX.Managers
                         rect.xMax - halfTexelX,
                         rect.yMax - halfTexelY);
                 }
+
+                var bytes = (long)Atlas.width * Atlas.height * 4 * 4 / 3;
+                Debug.Log($"[SkinManager] atlas {Atlas.width}x{Atlas.height} " +
+                          $"RGBA32+mips (~{bytes / 1048576} MiB), {sources.Count} sprites, padding 4, trilinear.");
             }
             finally
             {
