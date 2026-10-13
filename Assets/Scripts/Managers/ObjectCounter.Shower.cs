@@ -28,6 +28,9 @@ namespace MajdataViewX.Managers
 
         private readonly Dictionary<TMP_Text, OutputTextCache> outputTextCaches = new();
 
+        private double _lastShownTime;
+        private bool _timeTextInitialized;
+
         [SerializeField]
         Color AchievementDudColor;
         [SerializeField]
@@ -493,6 +496,13 @@ namespace MajdataViewX.Managers
         private void OutputTime()
         {
             var ctime = _timeProvider.AudioTime;
+            // The millisecond readout changes every frame and regenerates a
+            // TMP mesh each time; throttle to ~20 Hz. Visual change: the last
+            // digits step in 50 ms increments instead of every frame.
+            if (Math.Abs(ctime - _lastShownTime) < 0.05 && _timeTextInitialized)
+                return;
+            _lastShownTime = ctime;
+            _timeTextInitialized = true;
             var timeNowInt = (int)ctime;
             var minute = timeNowInt / 60;
             var second = timeNowInt - 60 * minute;
