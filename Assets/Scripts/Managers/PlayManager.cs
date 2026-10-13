@@ -165,7 +165,16 @@ namespace MajdataViewX.Managers
                 AbsolutePerfect = _setting.AbsolutePerfect,
             };
             //audio
+            var answerWasMuted = _audioManager.IsAnswerMuted;
             _audioManager.Setting(setting.GlobalAudioOffset, volumeSetting);
+            // Muted answers skip the timing point build; a volume change in
+            // either direction must rebuild or clear the stale list. The reset
+            // keeps a mid-play unmute consistent (past answers stay played).
+            if (answerWasMuted != _audioManager.IsAnswerMuted && _chart is { IsDisposed: false })
+            {
+                _audioManager.GenerateAnswerSFX(_chart, _lastClockCount);
+                _audioManager.ResetAnswerSFX(_timeProvider.NoteTime);
+            }
             //simulate
             _inputManager.ShowHand = _setting.ShowHand;
             //counter

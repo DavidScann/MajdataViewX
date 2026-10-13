@@ -40,6 +40,8 @@ namespace MajdataViewX.Managers
         // answer SFX gen
         private readonly List<AnswerTimingPoint> _answerTimingPoints = new();
         private readonly object _answerSfxLock = new();
+        // Mirrors MajVolumeSetting.Answer (0.9 default); 0 mutes the answers.
+        private float _answerVolume = 0.9f;
         // note SFX
         // DO NOT USE THIS WHEN PLAY STARTED, MAY CAUSE AtomicSafetyHandle Exception, WE DONT CARE THIS
         public NativeArray<bool> noteSfxPlaybackRequests = new(SFX_COUNT, Allocator.Persistent);
@@ -180,6 +182,7 @@ namespace MajdataViewX.Managers
         public void Setting(double globalAudioOffset, MajVolumeSetting v)
         {
             GlobalAudioOffset = globalAudioOffset;
+            _answerVolume = v.Answer;
 
             foreach (var sample in _noteSfx)
                 sample.Volume = sample.SampleType switch
@@ -402,8 +405,20 @@ namespace MajdataViewX.Managers
 
         //Sfx control
 
+        /// <summary>True when the answer volume silences their playback.</summary>
+        public bool IsAnswerMuted => _answerVolume <= 0f;
+
         public void GenerateAnswerSFX(SimaiChart chart, int clockCount = 0)
         {
+            // Muted answers: clear instead of building and sorting the timing
+            // list; PlayManager.Setting regenerates when the volume returns.
+            if (IsAnswerMuted)
+            {
+                lock (_answerSfxLock)
+                    _answerTimingPoints.Clear();
+                return;
+            }
+
             //Generate ClockSounds
             if (chart.Timings.IsEmpty)
             {
