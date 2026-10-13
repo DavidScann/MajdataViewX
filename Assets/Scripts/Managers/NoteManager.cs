@@ -368,12 +368,17 @@ namespace MajdataViewX.Managers
                         touchGroupJudgedCounts = touchGroupJudgedCounts.AsArray(),
                     }.Schedule(touches.Length, 128, h);
 
-                var tapLineSort = _tapLineGroup.ScheduleSort(h);
-                var eachLineSort = _eachLineGroup.ScheduleSort(h);
-                var slideSort = _slideGroup.ScheduleSort(h);
-                var notesSort = _notesGroup.ScheduleSort(h);
-                var thBorderSort = _thBorderGroup.ScheduleSort(h);
-                var touchSort = _touchGroup.ScheduleSort(h);
+                // Groups whose writers are all idle this frame provably end at
+                // count 0; skip scheduling their sort jobs. The count pointer
+                // can't be read here: the writer jobs are still queued/running.
+                var hasNoteWriters = taps.Length + holds.Length + slides.Length > 0;
+                var hasTouchWriters = touches.Length + touchHolds.Length > 0;
+                var tapLineSort = hasNoteWriters ? _tapLineGroup.ScheduleSort(h) : h;
+                var eachLineSort = eachLines.Length > 0 ? _eachLineGroup.ScheduleSort(h) : h;
+                var slideSort = slides.Length > 0 ? _slideGroup.ScheduleSort(h) : h;
+                var notesSort = hasNoteWriters ? _notesGroup.ScheduleSort(h) : h;
+                var thBorderSort = touchHolds.Length > 0 ? _thBorderGroup.ScheduleSort(h) : h;
+                var touchSort = hasTouchWriters ? _touchGroup.ScheduleSort(h) : h;
 
                 _prevChain = JobHandle.CombineDependencies(
                     JobHandle.CombineDependencies(tapLineSort, eachLineSort),
