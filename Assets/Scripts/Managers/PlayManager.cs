@@ -46,6 +46,10 @@ namespace MajdataViewX.Managers
         private string _lastLevel = string.Empty;
         private string _lastDesigner = string.Empty;
         private int _lastDifficulty;
+        // Identity of the loaded payload: an Update with the same chart text
+        // and difficulty only refreshes metadata instead of reloading notes.
+        private string _lastChartText = string.Empty;
+        private int _lastClockCount;
         private bool _viewUnloaded;
 
         private SpriteRenderer _bgCover = null!;
@@ -190,8 +194,46 @@ namespace MajdataViewX.Managers
 
             var previousState = _state;
             _state = ViewStatus.Busy;
-            
-            var chart = SimaiChart.Parse(chartText ?? string.Empty);
+
+            var text = chartText ?? string.Empty;
+
+            // The editor pushes an Update after every debounced analysis while
+            // typing (~9/s). When the chart text and difficulty are unchanged
+            // the notes, answer timings and counters already match, so only
+            // refresh the metadata that can still change instead of re-parsing
+            // and rebuilding everything.
+            if (_chart is { IsDisposed: false } &&
+                text == _lastChartText &&
+                selectedDifficulty == _lastDifficulty)
+            {
+                _currentOffset = offset;
+                _timeProvider.offset = offset;
+
+                var newTitle = title ?? string.Empty;
+                var newArtist = artist ?? string.Empty;
+                var newLevel = level ?? string.Empty;
+                var newDesigner = designer ?? string.Empty;
+                if (newTitle != _lastTitle || newArtist != _lastArtist ||
+                    newLevel != _lastLevel || newDesigner != _lastDesigner)
+                {
+                    _lastTitle = newTitle;
+                    _lastArtist = newArtist;
+                    _lastLevel = newLevel;
+                    _lastDesigner = newDesigner;
+                    _dataLoader.UpdateMetadata(newTitle, newArtist, newLevel, newDesigner, selectedDifficulty);
+                }
+
+                if (clockCount != _lastClockCount)
+                {
+                    _lastClockCount = clockCount;
+                    _audioManager.GenerateAnswerSFX(_chart, clockCount);
+                }
+
+                _state = previousState;
+                return;
+            }
+
+            var chart = SimaiChart.Parse(text);
 
             _chart?.Dispose();
             _chart = chart;
@@ -202,6 +244,8 @@ namespace MajdataViewX.Managers
             _lastLevel = level ?? string.Empty;
             _lastDesigner = designer ?? string.Empty;
             _lastDifficulty = selectedDifficulty;
+            _lastChartText = text;
+            _lastClockCount = clockCount;
 
             //answer
             _audioManager.GenerateAnswerSFX(chart, clockCount);
