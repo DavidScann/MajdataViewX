@@ -8,6 +8,8 @@ using MajdataViewX.Types.Rendering;
 using MajdataViewX.Utils;
 using MajdataViewX.Utils.Extensions;
 using Cimai;
+using System;
+using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
@@ -19,13 +21,12 @@ namespace MajdataViewX.Managers
 {
     public partial class NoteManager : MonoBehaviour
     {
-        /// <summary>
-        /// note数量/最后一个note的时间大于该常数时使用HIGH_DENSITY_CAPACITY_MULTIPLIER
-        /// </summary>
-        private const float HIGH_DENSITY_THRESHOLD = 1145.14f;
-        private const int HIGH_DENSITY_CAPACITY_MULTIPLIER = 3;
-        private const int DEFAULT_RENDER_CAPACITY = 65536;
-        private const int DEFAULT_SLIDE_RENDER_CAPACITY = 262144;
+        private const int NOTE_CAPACITY_FLOOR = 4096;
+        private const int NOTE_CAPACITY_CEILING = 65536;
+        private const int SLIDE_CAPACITY_FLOOR = 4096;
+        private const int SLIDE_CAPACITY_CEILING = 65536;
+        private const float RENDER_WINDOW_LEAD_SEC = 8f;
+        private const float RENDER_WINDOW_TAIL_SEC = 5f;
 
         public float NoteDensity { get; private set; }
 
@@ -68,7 +69,9 @@ namespace MajdataViewX.Managers
         Material _matMask;
         Mesh _lineMesh;
         Mesh _quadMesh;
-        int _renderCapacityMultiplier;
+        int _renderCapacityMultiplier = 1;
+        int _renderNoteCapacity;
+        int _renderSlideCapacity;
 
         JobHandle _prevChain;
         bool _isJobScheduledThisFrame;
@@ -93,7 +96,7 @@ namespace MajdataViewX.Managers
             _matHit = new Material(Shader.Find("Custom/Hit"));
             _hitMesh = MeshGenerator.CreateCircleMesh(8, 1f, true);
 
-            CreateRenderGroups(1);
+            CreateRenderGroups(NOTE_CAPACITY_FLOOR, SLIDE_CAPACITY_FLOOR);
 
             _noteUvsBuffer = new(
                 GraphicsBuffer.Target.Structured,
@@ -131,19 +134,19 @@ namespace MajdataViewX.Managers
             ResetDJAutoHands();
         }
 
-        private void CreateRenderGroups(int capacityMultiplier)
+        private void CreateRenderGroups(int noteCapacity, int slideCapacity)
         {
-            _renderCapacityMultiplier = capacityMultiplier;
-            var capacity = checked(DEFAULT_RENDER_CAPACITY * capacityMultiplier);
-            var slideCapacity = checked(DEFAULT_SLIDE_RENDER_CAPACITY * capacityMultiplier);
+            _renderNoteCapacity = noteCapacity;
+            _renderSlideCapacity = slideCapacity;
+            _renderCapacityMultiplier = Math.Max(1, noteCapacity / NOTE_CAPACITY_FLOOR);
 
-            _tapLineGroup = new RenderGroup<LineRenderData>(_matLine, _lineMesh, 0, capacity);
-            _eachLineGroup = new RenderGroup<LineRenderData>(_matLine, _lineMesh, 1, capacity);
+            _tapLineGroup = new RenderGroup<LineRenderData>(_matLine, _lineMesh, 0, noteCapacity);
+            _eachLineGroup = new RenderGroup<LineRenderData>(_matLine, _lineMesh, 1, noteCapacity);
             _slideGroup = new RenderGroup<SimpleRenderData>(_matSimple, _quadMesh, 2, slideCapacity);
-            _notesGroup = new RenderGroup<NotesRenderData>(_matNotes, _quadMesh, 3, capacity);
-            _thBorderGroup = new RenderGroup<MaskRenderData>(_matMask, _quadMesh, 4, capacity);
-            _touchGroup = new RenderGroup<SimpleRenderData>(_matSimple, _quadMesh, 5, capacity);
-            _hitSwipeGroup = new RenderGroup<HitRenderData>(_matHit, _hitMesh, 6, capacity);
+            _notesGroup = new RenderGroup<NotesRenderData>(_matNotes, _quadMesh, 3, noteCapacity);
+            _thBorderGroup = new RenderGroup<MaskRenderData>(_matMask, _quadMesh, 4, noteCapacity);
+            _touchGroup = new RenderGroup<SimpleRenderData>(_matSimple, _quadMesh, 5, noteCapacity);
+            _hitSwipeGroup = new RenderGroup<HitRenderData>(_matHit, _hitMesh, 6, noteCapacity);
         }
 
         private void DisposeRenderGroups()
@@ -170,15 +173,79 @@ namespace MajdataViewX.Managers
                 ? noteCount / (float)lastNoteTime
                 : noteCount > 0 ? float.PositiveInfinity : 0f;
 
-            var capacityMultiplier = NoteDensity > HIGH_DENSITY_THRESHOLD
-                ? HIGH_DENSITY_CAPACITY_MULTIPLIER
-                : 1;
-            if (capacityMultiplier == _renderCapacityMultiplier) return;
+            // Sweep note lifetimes over the loaded lists to find the peak
+            // concurrent render instances. Windows are generous upper bounds
+            // on approach + judge tails; undersizing is safe anyway
+            // (RenderGroup clamps and logs overflows) and only costs memory.
+            var events = new List<(float time, int notes, int arrows)>(
+                (taps.Length + holds.Length + slides.Length + touches.Length + touchHolds.Length + eachLines.Length) * 2 + 16);
+            void AddInterval(float start, float end, int notes, int arrows)
+            {
+                events.Add((start - RENDER_WINDOW_LEAD_SEC, notes, arrows));
+                events.Add((end + RENDER_WINDOW_TAIL_SEC, -notes, -arrows));
+            }
+            for (var i = 0; i < taps.Length; i++)
+                AddInterval(taps[i].Time, taps[i].Time, 1, 0);
+            for (var i = 0; i < holds.Length; i++)
+                AddInterval(holds[i].time, holds[i].time + holds[i].LastFor, 1, 0);
+            for (var i = 0; i < touches.Length; i++)
+                AddInterval(touches[i].time, touches[i].time, 1, 0);
+            for (var i = 0; i < touchHolds.Length; i++)
+                AddInterval(touchHolds[i].time, touchHolds[i].time + touchHolds[i].LastFor, 1, 0);
+            for (var i = 0; i < eachLines.Length; i++)
+                AddInterval(eachLines[i].time, eachLines[i].time, 1, 0);
+            for (var i = 0; i < slides.Length; i++)
+            {
+                ref var slide = ref slides.ElementRef(i);
+                AddInterval(slide.tapTime, slide.shootTime + slide.LastFor, 1, slide.slideArrowsCount);
+            }
+            events.Sort((a, b) => a.time.CompareTo(b.time));
+
+            var curNotes = 0;
+            var curArrows = 0;
+            var maxNotes = 0;
+            var maxArrows = 0;
+            foreach (var (_, notes, arrows) in events)
+            {
+                curNotes += notes;
+                curArrows += arrows;
+                if (curNotes > maxNotes) maxNotes = curNotes;
+                if (curArrows > maxArrows) maxArrows = curArrows;
+            }
+
+            var noteCapacity = Math.Clamp(NextPow2(maxNotes * 2 + 128), NOTE_CAPACITY_FLOOR, NOTE_CAPACITY_CEILING);
+            var slideCapacity = Math.Clamp(NextPow2(maxArrows * 2 + 128), SLIDE_CAPACITY_FLOOR, SLIDE_CAPACITY_CEILING);
+
+            // The editor eval harness (DJAutoEval) drives Load without Start,
+            // so the groups may not exist yet: record the wish and return.
+            if (_notesGroup == null)
+            {
+                _renderNoteCapacity = noteCapacity;
+                _renderSlideCapacity = slideCapacity;
+                _renderCapacityMultiplier = Math.Max(1, noteCapacity / NOTE_CAPACITY_FLOOR);
+                return;
+            }
+            if (noteCapacity == _renderNoteCapacity && slideCapacity == _renderSlideCapacity) return;
 
             _prevChain.Complete();
             _isJobScheduledThisFrame = false;
             DisposeRenderGroups();
-            CreateRenderGroups(capacityMultiplier);
+            CreateRenderGroups(noteCapacity, slideCapacity);
+            Debug.Log($"[NoteManager] render capacity: notes={noteCapacity} " +
+                      $"(peak concurrent {maxNotes}), slides={slideCapacity} " +
+                      $"(peak arrows {maxArrows}), total notes {noteCount}.");
+        }
+
+        private static int NextPow2(int v)
+        {
+            if (v <= 1) return 1;
+            v--;
+            v |= v >> 1;
+            v |= v >> 2;
+            v |= v >> 4;
+            v |= v >> 8;
+            v |= v >> 16;
+            return v + 1;
         }
 
         void Update()

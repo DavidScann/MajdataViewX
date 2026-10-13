@@ -23,6 +23,7 @@ namespace MajdataViewX.Types.Rendering
 
         int _writeIndex = -1;
         int _renderIndex = -1;
+        bool _overflowLoggedThisWrite;
 
         NativeArray<T> _noteRenderDatasThisFrame;
 
@@ -63,6 +64,7 @@ namespace MajdataViewX.Types.Rendering
         public void AdvanceWrite()
         {
             _writeIndex = (_writeIndex + 1) % MULTIPLE_COUNT;
+            _overflowLoggedThisWrite = false;
         }
 
         public NativeArray<T> LockForWrite()
@@ -73,7 +75,16 @@ namespace MajdataViewX.Types.Rendering
 
         public unsafe void UnlockWrite(bool sort = true)
         {
-            var count = Math.Min(_counts[_writeIndex], _maxInstances);
+            var requested = _counts[_writeIndex];
+            var count = Math.Min(requested, _maxInstances);
+            if (requested > _maxInstances && !_overflowLoggedThisWrite)
+            {
+                _overflowLoggedThisWrite = true;
+                Debug.LogWarning(
+                    $"[RenderGroup<{typeof(T).Name}>] overflow: " +
+                    $"dropped {requested - _maxInstances} of {requested} instances " +
+                    $"(capacity {_maxInstances}). Raise the render capacity.");
+            }
             _counts[_writeIndex] = count;
             if (sort && count > 1)
             {
