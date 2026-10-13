@@ -35,6 +35,11 @@ namespace MajdataViewX.Managers
         /// <summary>Wide-hand mode toggle (set by PlayManager from ViewSetting).</summary>
         public static bool WideHands;
 
+        // Camera.main performs a tag search plus GetComponent on every call;
+        // CheckScreenPos runs per pointer event per frame, so cache it and
+        // only re-resolve when the cached camera is gone (scene change).
+        private Camera? _mainCamera;
+
         public const float DJAUTO_TOUCH_DOUBLE_CIRCLE_SLIDE_START_SEC = -2 * FRAME_LENGTH_SEC;
         public const float DJAUTO_SLIDE_TAP_GUIDE_DELAY_SEC = 3 * FRAME_LENGTH_SEC;
 
@@ -108,8 +113,11 @@ namespace MajdataViewX.Managers
         }
         private void CheckScreenPos(Vector2 screenPos)
         {
-            var mainCamera = Camera.main;
-            var pos = (Vector2)mainCamera.ScreenToWorldPoint(new Vector3(screenPos.x, screenPos.y, 10f));
+            if (_mainCamera == null)
+                _mainCamera = Camera.main;
+            if (_mainCamera == null)
+                return;
+            var pos = (Vector2)_mainCamera.ScreenToWorldPoint(new Vector3(screenPos.x, screenPos.y, 10f));
 
             InputData.HandleWorldPosInput(pos, NoteManager.DJAUTO_HAND_RADIUS);
         }
@@ -172,7 +180,6 @@ namespace MajdataViewX.Managers
         public int* ActiveCoveragesCountPtr;
 
         int _djAutoWorldHitCount;
-        bool _showHandThisFrame;
 
         [NativeDisableUnsafePtrRestriction]
         public HitRenderData* hitRender;
@@ -365,7 +372,7 @@ namespace MajdataViewX.Managers
                             };
                         }
                     }
-                    else if (visualKind == DJAutoHandVisualKind.WorldHit && _showHandThisFrame)
+                    else if (visualKind == DJAutoHandVisualKind.WorldHit && ShowHand)
                     {
                         var count = _djAutoWorldHitCount;
                         visualAvailable = count < DJAUTO_WORLD_HIT_CAPACITY;
@@ -585,28 +592,6 @@ namespace MajdataViewX.Managers
 
 
         // ======User Input Part======
-
-        public void BeginHandler(bool showHandThisFrame)
-        {
-            _showHandThisFrame = showHandThisFrame;
-
-            // Must run after _prevChain.Complete(), before the DJAutoSim ticks and the render
-            // jobs; user input is read below. DJAuto input no longer uses the next-frame buffer:
-            // DJAutoSim writes the current state at a fixed step after BeginHandler; only the
-            // per-frame edge advance (for IsPadDown) happens here.
-            for (int i = 0; i < BUTTON_COUNT; i++)
-            {
-                ref var button = ref _buttonStates.ElementRef(i);
-                button.LastActiveDown = button.ActiveDown;
-                button.ActiveDown = 0;
-            }
-            for (int i = 0; i < SENSOR_COUNT; i++)
-            {
-                ref var sensor = ref _sensorStates.ElementRef(i);
-                sensor.LastActiveDown = sensor.ActiveDown;
-                sensor.ActiveDown = 0;
-            }
-        }
 
         /// <summary>
         /// Called by DJAutoSim per tick: reset hand/coverage data so the tick starts clean.

@@ -30,6 +30,10 @@ namespace MajdataViewX.Notes.NoteDatas
 
 		public bool IsFolded { get; set; }
 
+		// SV-mapped time, baked once at load (TimeData.GetPositionAtTime is a
+		// pure function of frozen load-time tables; see RebakeFakeTimes).
+		public float FakeTime { get; set; }
+
 		// outs
 		public float2 Pos { get; set; }
 		public float Scale { get; set; }

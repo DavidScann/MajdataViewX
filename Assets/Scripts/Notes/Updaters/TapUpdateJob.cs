@@ -19,6 +19,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct TapUpdateJob : IJobParallelFor
     {
         public NativeArray<TapData> taps;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<LineRenderData> tapLinesRender;
@@ -38,13 +41,14 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
+            var g = index + BeginIndex;
             if (!TimeData.IsStart)
             {
-                SeeOnlyUpdate(taps[index], index);
+                SeeOnlyUpdate(taps[g], g);
                 return;
             }
-            ref var tap = ref taps.ElementRef(index);
-            TransformUpdate(ref tap, index);
+            ref var tap = ref taps.ElementRef(g);
+            TransformUpdate(ref tap, g);
             AutoplayUpdate(ref tap);
             CheckUpdate(ref tap);
         }
@@ -54,7 +58,7 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = tap.IsIgnoreSV
                 ? TimeData.NoteTime - tap.Time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(tap.Time);
+                : TimeData.FakeNoteTime - tap.FakeTime;
             if (timing > 0) return;
 
             var rawDistance = timing * tap.Speed + 4.8f;
@@ -113,7 +117,7 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = tap.IsIgnoreSV
                 ? TimeData.NoteTime - tap.Time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(tap.Time);
+                : TimeData.FakeNoteTime - tap.FakeTime;
 
             var rawDistance = timing * tap.Speed + 4.8f;
             var clampedDistance = math.max(rawDistance, 1.225f);

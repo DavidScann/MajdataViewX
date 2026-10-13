@@ -325,7 +325,7 @@ namespace MajdataViewX.Managers
                 frameIndex++;
                 _writeIndex = (idx + 1) % _buffers.Length;
                 _published = idx;
-                if (frameIndex - lastLog >= _fps * 2)
+                if (MajCtx.DevLogs && frameIndex - lastLog >= _fps * 2)
                 {
                     lastLog = frameIndex;
                     Debug.Log($"[dbg][video] reader frame={frameIndex} audioTime={MajCtx._timeProvider.AudioTime:F2}");
@@ -343,7 +343,7 @@ namespace MajdataViewX.Managers
             _texture.LoadRawTextureData(_buffers[pub]);
             _texture.Apply(false);
             _consumed = pub;
-            if ((++_dbgFrameUploads & 255) == 0)
+            if (MajCtx.DevLogs && (++_dbgFrameUploads & 255) == 0)
                 Debug.Log($"[dbg][video] UpdateFrame uploads={_dbgFrameUploads}");
         }
 

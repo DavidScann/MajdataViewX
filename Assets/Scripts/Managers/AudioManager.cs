@@ -40,6 +40,11 @@ namespace MajdataViewX.Managers
         // answer SFX gen
         private readonly List<AnswerTimingPoint> _answerTimingPoints = new();
         private readonly object _answerSfxLock = new();
+        // First index in _answerTimingPoints not yet fired. The list is kept
+        // time-ordered (see GenerateAnswerSFX) and NoteTime is monotonic
+        // within a play, so each poll only advances this cursor instead of
+        // scanning the full list; ResetAnswerSFX repositions it on seek.
+        private int _answerSfxCursor;
         // Mirrors MajVolumeSetting.Answer (0.9 default); 0 mutes the answers.
         private float _answerVolume = 0.9f;
         // note SFX
@@ -205,22 +210,24 @@ namespace MajdataViewX.Managers
         {
             lock (_answerSfxLock)
             {
-                for (var i = 0; i < _answerTimingPoints.Count; i++)
+                var thisFrameSec = _timeProvider.NoteTime;
+                while (_answerSfxCursor < _answerTimingPoints.Count)
                 {
-                    var timing = _answerTimingPoints[i];
-
-                    if (timing.IsPlayed) continue;
-
-                    var thisFrameSec = _timeProvider.NoteTime;
-
-                    var delta = thisFrameSec - (timing.Timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC);
-                    if (delta > 0)
+                    var timing = _answerTimingPoints[_answerSfxCursor];
+                    if (timing.IsPlayed)
                     {
-                        if (timing.IsClock) SfxRequestsPtr[ANSWER_CLOCK] = true;
-                        else SfxRequestsPtr[ANSWER] = true;
-
-                        timing.IsPlayed = true;
+                        _answerSfxCursor++;
+                        continue;
                     }
+                    var delta = thisFrameSec - (timing.Timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC);
+                    if (delta <= 0)
+                        break;
+
+                    if (timing.IsClock) SfxRequestsPtr[ANSWER_CLOCK] = true;
+                    else SfxRequestsPtr[ANSWER] = true;
+
+                    timing.IsPlayed = true;
+                    _answerSfxCursor++;
                 }
             }
         }
@@ -229,7 +236,7 @@ namespace MajdataViewX.Managers
         {
             if (!isInited || _timeProvider.IsRecord) return;
 
-            if ((++_dbgOnUpdateCount & 1023) == 0)
+            if (DevLogs && (++_dbgOnUpdateCount & 1023) == 0)
                 Debug.Log($"[dbg][audio] thread alive");
 
             // 预览时不要有声音
@@ -415,7 +422,10 @@ namespace MajdataViewX.Managers
             if (IsAnswerMuted)
             {
                 lock (_answerSfxLock)
+                {
                     _answerTimingPoints.Clear();
+                    _answerSfxCursor = 0;
+                }
                 return;
             }
 
@@ -423,6 +433,7 @@ namespace MajdataViewX.Managers
             if (chart.Timings.IsEmpty)
             {
                 _answerTimingPoints.Clear();
+                _answerSfxCursor = 0;
                 return;
             }
             var firstBpm = chart.Timings[0].Bpm;
@@ -498,15 +509,33 @@ namespace MajdataViewX.Managers
                         lastAddedTime = t;
                     }
                 }
+                // Clocks were appended before answers; merge into one
+                // time-ordered list so the first-unplayed cursor is valid.
+                // Per-point trigger conditions are independent, so the order
+                // change affects nothing else (firing sets shared bool flags,
+                // the recording mixer iterates the whole list regardless).
+                _answerTimingPoints.Sort((a, b) => a.Timing.CompareTo(b.Timing));
+                _answerSfxCursor = 0;
             }
         }
 
         public void ResetAnswerSFX(double ignoreOffset)
         {
-            foreach (var tp in _answerTimingPoints)
+            lock (_answerSfxLock)
             {
-                if (tp.Timing < ignoreOffset) tp.IsPlayed = true;
-                else tp.IsPlayed = false;
+                var cursor = 0;
+                foreach (var tp in _answerTimingPoints)
+                {
+                    if (tp.Timing < ignoreOffset)
+                    {
+                        tp.IsPlayed = true;
+                        cursor++;
+                    }
+                    else tp.IsPlayed = false;
+                }
+                // The list is time-ordered: every played point precedes every
+                // unplayed one, so the cursor is the played-prefix length.
+                _answerSfxCursor = cursor;
             }
         }
 

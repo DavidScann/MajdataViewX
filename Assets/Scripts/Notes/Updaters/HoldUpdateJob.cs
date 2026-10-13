@@ -21,6 +21,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct HoldUpdateJob : IJobParallelFor
     {
         public NativeArray<HoldData> holds;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<LineRenderData> tapLinesRender;
@@ -40,13 +43,14 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
+            var g = index + BeginIndex;
             if (!TimeData.IsStart)
             {
-                SeeOnlyUpdate(holds[index], index);
+                SeeOnlyUpdate(holds[g], g);
                 return;
             }
-            ref var hold = ref holds.ElementRef(index);
-            TransformUpdate(ref hold, index);
+            ref var hold = ref holds.ElementRef(g);
+            TransformUpdate(ref hold, g);
             AutoplayUpdate(ref hold);
             CheckUpdate(ref hold);
         }
@@ -58,7 +62,7 @@ namespace MajdataViewX.Notes.Updaters
             // ---- body ----
             var headTiming = hold.isIgnoreSV
                 ? TimeData.NoteTime - hold.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(hold.time);
+                : TimeData.FakeNoteTime - hold.fakeTime;
             var headDistance = headTiming * hold.speed + 4.8f;
             var clampedDistance = math.max(headDistance, 1.225f);
 
@@ -68,7 +72,7 @@ namespace MajdataViewX.Notes.Updaters
             // ---- Tail (hold end) ----
             var tailTiming = hold.isIgnoreSV
                 ? TimeData.NoteTime - (hold.time + hold.LastFor)
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(hold.time + hold.LastFor);
+                : TimeData.FakeNoteTime - hold.fakeEndTime;
             var tailDistance = tailTiming * hold.speed + 4.8f;
 
             if (tailTiming > 0) return;
@@ -173,7 +177,7 @@ namespace MajdataViewX.Notes.Updaters
             // ---- body ----
             var headTiming = hold.isIgnoreSV
                 ? TimeData.NoteTime - hold.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(hold.time);
+                : TimeData.FakeNoteTime - hold.fakeTime;
             var headDistance = headTiming * hold.speed + 4.8f;
             var clampedDistance = math.max(headDistance, 1.225f);
 
@@ -183,7 +187,7 @@ namespace MajdataViewX.Notes.Updaters
             // ---- Tail (hold end) ----
             var tailTiming = hold.isIgnoreSV
                 ? TimeData.NoteTime - (hold.time + hold.LastFor)
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(hold.time + hold.LastFor);
+                : TimeData.FakeNoteTime - hold.fakeEndTime;
             var tailDistance = tailTiming * hold.speed + 4.8f;
 
             // ---- Invisible ----

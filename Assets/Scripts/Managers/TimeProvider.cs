@@ -29,6 +29,13 @@ namespace MajdataViewX.Managers
         private static NativeList<(float time, float sVeloc)> SVList = new(20, Allocator.Persistent);
         private static NativeArray<(float k, float b)> SVFuncArgs;
 
+        /// <summary>
+        /// True when the loaded SV tables contain a negative scroll velocity.
+        /// Negative SV breaks fake-time monotonicity, so the render-window
+        /// binary searches fall back to full future scans while set.
+        /// </summary>
+        public static bool SVHasNegative;
+
         private double startRealtime; //the beginning of the program is 0
         private float startAt; //the beginning of the audio is 0
         public float offset;
@@ -109,16 +116,19 @@ namespace MajdataViewX.Managers
         public unsafe void LoadSV(ReadOnlySpan<SimaiTiming> commaTimings)
         {
             SVList.Clear();
+            SVHasNegative = false;
             if (SVFuncArgs.IsCreated) SVFuncArgs.Dispose();
             foreach (var timing in commaTimings)
             {
                 if (SVList.Length == 0 || SVList[^1].sVeloc != timing.SVeloc)
                 {
                     SVList.Add(((float)timing.Time, timing.SVeloc));
+                    if (timing.SVeloc < 0f) SVHasNegative = true;
                 }
             }
             if (SVList.Length == 0)
             {
+                _noteManager?.RebakeFakeTimes();
                 return;
             }
 
@@ -145,6 +155,8 @@ namespace MajdataViewX.Managers
             TimeData.__SVListLength = SVList.Length;
             TimeData.__SVFuncArgsPtr = SVFuncArgs.GetUnsafeReadOnlyPtr();
             TimeData.__SVFuncArgsLength = SVFuncArgs.Length;
+
+            _noteManager?.RebakeFakeTimes();
         }
 
         public void SetStartTime(double _startAt, double _offset, float _speed, PlaybackMode mode, int fps = 60)

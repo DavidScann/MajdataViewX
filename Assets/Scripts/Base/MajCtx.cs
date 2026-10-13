@@ -27,6 +27,14 @@ namespace MajdataViewX.Base
         public const float FRAME_LENGTH_SEC = 1f / 60;
         public const float FRAME_LENGTH_MSEC = FRAME_LENGTH_SEC * 1000;
 
+        /// <summary>
+        /// Master switch for the [dbg] diagnostic logs scattered across the
+        /// frame pipeline (NoteManager, DJAutoSim, AudioManager, BgManager,
+        /// BgVideoPipe). Defaults to false so release builds stay quiet; flip
+        /// to true in a debugger or a dev build to recover them.
+        /// </summary>
+        public static bool DevLogs;
+
         public const int BUTTON_COUNT = 8;
         public const int SENSOR_COUNT = 33;
 

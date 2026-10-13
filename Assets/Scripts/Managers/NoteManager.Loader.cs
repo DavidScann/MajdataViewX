@@ -39,6 +39,9 @@ namespace MajdataViewX.Managers
         public unsafe void Load(SimaiChart chart)
         {
             _prevChain.Complete();
+            // The sim's per-list cursors index into these lists; the clear +
+            // refill below would dangle them, so reset the sim first.
+            _djAutoSim.Reset();
 
             // 防御性清空：正常流程下 Stop 时 ResetCur 已清空，
             // 此处防止"未 Stop 就重新 Load"导致 NativeList 累积
@@ -56,6 +59,8 @@ namespace MajdataViewX.Managers
             touchHoldGroupTotalCounts.Clear();
             touchHoldGroupPressedCounts.Clear();
             touchHoldGroupCoverResults.Clear();
+
+            ResetNoteCursors();
 
             if (chart.Timings.Length == 0) return; //涉及内存清空的就不干了没必要
 
@@ -545,7 +550,55 @@ namespace MajdataViewX.Managers
                 return;
             }
             el.Init();
+            el.fakeTime = BakeFakeTime(el.time);
+            _minTapHSpeed = Math.Min(_minTapHSpeed, speed);
             eachLines.Add(el);
+        }
+
+        /// <summary>
+        /// SV-mapped position of a chart time. GetPositionAtTime is a pure
+        /// function of the SV tables frozen by TimeProvider.LoadSV, so every
+        /// note's fake time is baked once here instead of re-run per note per
+        /// job per frame (~650 calls/frame).
+        /// </summary>
+        private static float BakeFakeTime(float time) =>
+            MajBurst.TimeData.GetPositionAtTime(time);
+
+        /// <summary>
+        /// Re-bakes every note's fake time from the current SV tables. Called
+        /// by TimeProvider.LoadSV whenever the tables reload (LoadSV runs
+        /// before Load in DataLoader, so the Load* bakes above normally win;
+        /// this covers any SV-reload-after-load flow).
+        /// </summary>
+        public void RebakeFakeTimes()
+        {
+            for (var i = 0; i < taps.Length; i++)
+            {
+                ref var tap = ref taps.ElementRef(i);
+                tap.FakeTime = BakeFakeTime(tap.Time);
+            }
+            for (var i = 0; i < holds.Length; i++)
+            {
+                ref var hold = ref holds.ElementRef(i);
+                hold.fakeTime = BakeFakeTime(hold.time);
+                hold.fakeEndTime = BakeFakeTime(hold.time + hold.LastFor);
+            }
+            for (var i = 0; i < touches.Length; i++)
+            {
+                ref var touch = ref touches.ElementRef(i);
+                touch.fakeTime = BakeFakeTime(touch.time);
+            }
+            for (var i = 0; i < touchHolds.Length; i++)
+            {
+                ref var th = ref touchHolds.ElementRef(i);
+                th.fakeTime = BakeFakeTime(th.time);
+                th.fakeEndTime = BakeFakeTime(th.time + th.LastFor);
+            }
+            for (var i = 0; i < eachLines.Length; i++)
+            {
+                ref var el = ref eachLines.ElementRef(i);
+                el.fakeTime = BakeFakeTime(el.time);
+            }
         }
 
         private void LoadTap(
@@ -580,6 +633,8 @@ namespace MajdataViewX.Managers
                 taps.ElementRef(taps.Length - 3).IsFolded = true;
             }
             tap.Init();
+            tap.FakeTime = BakeFakeTime(tap.Time);
+            _minTapHSpeed = Math.Min(_minTapHSpeed, timing.HSpeed);
             taps.Add(tap);
 
             if (!note.IsMine)
@@ -633,6 +688,9 @@ namespace MajdataViewX.Managers
                 holds.ElementRef(holds.Length - 3).isFolded = true;
             }
             hold.Init();
+            hold.fakeTime = BakeFakeTime(hold.time);
+            hold.fakeEndTime = BakeFakeTime(hold.time + hold.LastFor);
+            _minTapHSpeed = Math.Min(_minTapHSpeed, timing.HSpeed);
             holds.Add(hold);
 
             if (!note.IsMine)
@@ -685,6 +743,8 @@ namespace MajdataViewX.Managers
                 touches.ElementRef(touches.Length - 3).isFolded = true;
             }
             touch.Init();
+            touch.fakeTime = BakeFakeTime(touch.time);
+            _minTouchHSpeed = Math.Min(_minTouchHSpeed, timing.HSpeed);
             touches.Add(touch);
             loadedTouches[(int)sensor].Add(new()
             {
@@ -733,6 +793,9 @@ namespace MajdataViewX.Managers
                 touchHolds.ElementRef(touchHolds.Length - 3).isFolded = true;
             }
             th.Init();
+            th.fakeTime = BakeFakeTime(th.time);
+            th.fakeEndTime = BakeFakeTime(th.time + th.LastFor);
+            _minTouchHSpeed = Math.Min(_minTouchHSpeed, timing.HSpeed);
             touchHolds.Add(th);
 
             if (!note.IsMine &&
@@ -919,6 +982,7 @@ namespace MajdataViewX.Managers
 
             loadedSlideLength += metadata.SlideLength;
             loadedSlideTime += note.Duration;
+            _minTapHSpeed = Math.Min(_minTapHSpeed, timing.HSpeed);
 
             return noteContent;
         }
@@ -977,6 +1041,17 @@ namespace MajdataViewX.Managers
         {
             //重置一下sensor/button index
             MajBurst.InputData.ResetState();
+            // This path un-ends notes (seek/mid-song start), which invalidates
+            // the alive-begin cursors; speed minimums are load-time facts and stay.
+            _tapBegin = 0;
+            _holdBegin = 0;
+            _slideBegin = 0;
+            _touchBegin = 0;
+            _touchHoldBegin = 0;
+            _eachBegin = 0;
+            // This path un-ends notes (seek/mid-song start), which invalidates
+            // the sim's ended-prefix cursors; Reset also re-anchors sim time.
+            _djAutoSim.Reset();
             for (int i = 0; i < taps.Length; i++)
             {
                 ref var tap = ref taps.ElementRef(i);

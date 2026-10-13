@@ -13,6 +13,9 @@ namespace MajdataViewX.Notes.NoteDatas
         public float hspeed;
         public bool usingSV;
 
+        // SV-mapped time, baked once at load (see RebakeFakeTimes).
+        public float fakeTime;
+
         public bool isEnd;
 
         public NoteSp lineSprite;

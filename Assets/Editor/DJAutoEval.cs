@@ -160,17 +160,19 @@ public static class DJAutoEval
         };
 
         // ---- run: simulate render frames at `fps`, sim ticks 240Hz inside ----
+        // Per-frame edge advance (LastActiveDown rollover) mirrors the game's
+        // OnLateUpdate; ShowHand is off in the harness so no visual writes run.
         var dt = 1f / Mathf.Max(fps, 1);
         var tEnd = lastTime + 5f; // tail for window misses
         for (var t = -3f; t < tEnd; t += dt)
         {
-            MajBurst.InputData.BeginHandler(false);
+            MajBurst.InputData.OnLateUpdate();
             sim.Step(t, ctx);
         }
         // final frames: flush everything
         for (var t = tEnd; t < tEnd + 0.5f; t += dt)
         {
-            MajBurst.InputData.BeginHandler(false);
+            MajBurst.InputData.OnLateUpdate();
             sim.Step(t, ctx);
         }
 

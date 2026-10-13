@@ -21,6 +21,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct TouchUpdateJob : IJobParallelFor
     {
         public NativeArray<TouchData> touches;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<SimpleRenderData> touchesRender;
@@ -39,13 +42,14 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
+            var g = index + BeginIndex;
             if (!TimeData.IsStart)
             {
-                SeeOnlyUpdate(touches[index], index);
+                SeeOnlyUpdate(touches[g], g);
                 return;
             }
-            ref var touch = ref touches.ElementRef(index);
-            TransformUpdate(ref touch, index);
+            ref var touch = ref touches.ElementRef(g);
+            TransformUpdate(ref touch, g);
             AutoplayUpdate(ref touch);
             CheckUpdate(ref touch);
         }
@@ -59,7 +63,7 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = touch.isIgnoreSV
                 ? TimeData.NoteTime - touch.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(touch.time);
+                : TimeData.FakeNoteTime - touch.fakeTime;
             if (timing > 0) return;
             var pow = -math.exp(8f * (timing * 0.43f / touch.moveDuration) - 0.85f) + 0.42f;
             var fanDist = math.clamp(pow, 0f, 0.4f);
@@ -141,7 +145,7 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = touch.isIgnoreSV
                 ? TimeData.NoteTime - touch.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(touch.time);
+                : TimeData.FakeNoteTime - touch.fakeTime;
             var pow = -math.exp(8f * (timing * 0.43f / touch.moveDuration) - 0.85f) + 0.42f;
             var fanDist = math.clamp(pow, 0f, 0.4f);
 

@@ -23,6 +23,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct SlideUpdateJob : IJobParallelFor
     {
         public NativeArray<SlideData> slides;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<SimpleRenderData> slidesRender;
@@ -49,13 +52,14 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
+            var g = index + BeginIndex;
             if (!TimeData.IsStart)
             {
-                SeeOnlyUpdate(slides[index], index);
+                SeeOnlyUpdate(slides[g], g);
                 return;
             }
-            ref var slide = ref slides.ElementRef(index);
-            TransformUpdate(ref slide, index);
+            ref var slide = ref slides.ElementRef(g);
+            TransformUpdate(ref slide, g);
             AutoplayUpdate(ref slide);
             CheckUpdate(ref slide);
         }

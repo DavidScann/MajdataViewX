@@ -21,6 +21,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct TouchHoldUpdateJob : IJobParallelFor
     {
         public NativeArray<TouchHoldData> touchHolds;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<SimpleRenderData> simpleRender;
@@ -47,13 +50,14 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
+            var g = index + BeginIndex;
             if (!TimeData.IsStart)
             {
-                SeeOnlyUpdate(touchHolds[index], index);
+                SeeOnlyUpdate(touchHolds[g], g);
                 return;
             }
-            ref var th = ref touchHolds.ElementRef(index);
-            TransformUpdate(ref th, index);
+            ref var th = ref touchHolds.ElementRef(g);
+            TransformUpdate(ref th, g);
             AutoplayUpdate(ref th);
             CheckUpdate(ref th);
         }
@@ -64,10 +68,10 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = th.isIgnoreSV
                 ? TimeData.NoteTime - th.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(th.time);
+                : TimeData.FakeNoteTime - th.fakeTime;
             var lastFor = th.isIgnoreSV
                 ? th.LastFor
-                : TimeData.GetPositionAtTime(th.time + th.LastFor) - TimeData.GetPositionAtTime(th.time);
+                : th.fakeEndTime - th.fakeTime;
             if (timing > lastFor) return;
 
             var pow = -math.exp(8f * (timing * 0.43f / th.moveDuration) - 0.85f) + 0.42f;
@@ -160,14 +164,25 @@ namespace MajdataViewX.Notes.Updaters
 
             var timing = th.isIgnoreSV
                 ? TimeData.NoteTime - th.time
-                : TimeData.FakeNoteTime - TimeData.GetPositionAtTime(th.time);
+                : TimeData.FakeNoteTime - th.fakeTime;
             var lastFor = th.isIgnoreSV
                 ? th.LastFor
-                : TimeData.GetPositionAtTime(th.time + th.LastFor) - TimeData.GetPositionAtTime(th.time);
+                : th.fakeEndTime - th.fakeTime;
 
-            var wholeDuration = 3.209385682f * math.pow(th.speed, -0.9549621752f);
-            var moveDuration = 0.8f * wholeDuration;
-            var displayDuration = 0.2f * wholeDuration;
+            // Approach durations were baked in Init; TouchSpeed is
+            // live-adjustable mid-song, so re-bake on change (rare) instead
+            // of math.pow per touchhold per frame.
+            if (th.bakedTouchSpeed != NoteHelper.Settings.TouchSpeed)
+            {
+                th.bakedTouchSpeed = NoteHelper.Settings.TouchSpeed;
+                th.wholeDuration = 3.209385682f * math.pow(th.speed, -0.9549621752f);
+                th.moveDuration = 0.8f * th.wholeDuration;
+                th.displayDuration = 0.2f * th.wholeDuration;
+            }
+
+            var wholeDuration = th.wholeDuration;
+            var moveDuration = th.moveDuration;
+            var displayDuration = th.displayDuration;
 
             var pow = -math.exp(8f * (timing * 0.43f / moveDuration) - 0.85f) + 0.42f;
             var fanDist = math.clamp(pow, 0f, 0.4f);
