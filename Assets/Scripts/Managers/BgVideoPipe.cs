@@ -13,7 +13,7 @@ namespace MajdataViewX.Managers
     /// <summary>
     /// Background video player for platforms where Unity's VideoPlayer cannot
     /// decode the file (Linux has no H.264 decoder). Spawns ffmpeg, reads raw
-    /// RGBA frames from its stdout on a worker thread, and uploads them to a
+    /// RGB frames from its stdout on a worker thread, and uploads them to a
     /// Texture2D for the BgManager's SpriteRenderer to display.
     /// </summary>
     public class BgVideoPipe : IDisposable
@@ -43,6 +43,11 @@ namespace MajdataViewX.Managers
         readonly double _fps;
         double _startSec;
 
+        // RGB24 uploads a quarter less data per frame than RGBA32 (the video
+        // has no alpha); fall back to RGBA32 if the device rejects the format.
+        readonly bool _rgb24;
+        readonly string _pixelFormat;
+
         Texture2D _texture;
         Sprite _sprite;
         int _dbgFrameUploads;
@@ -60,7 +65,9 @@ namespace MajdataViewX.Managers
             Height = height;
             _fps = fps > 1 ? fps : 30;
             _startSec = 0;
-            var frameBytes = width * height * 4;
+            _rgb24 = SystemInfo.SupportsTextureFormat(TextureFormat.RGB24);
+            _pixelFormat = _rgb24 ? "rgb24" : "rgba";
+            var frameBytes = width * height * (_rgb24 ? 3 : 4);
             _buffers = new[]
             {
                 new byte[frameBytes],
@@ -68,7 +75,7 @@ namespace MajdataViewX.Managers
                 new byte[frameBytes],
             };
 
-            _texture = new Texture2D(Width, Height, TextureFormat.RGBA32, false)
+            _texture = new Texture2D(Width, Height, _rgb24 ? TextureFormat.RGB24 : TextureFormat.RGBA32, false)
             {
                 filterMode = FilterMode.Bilinear,
                 wrapMode = TextureWrapMode.Clamp,
@@ -249,7 +256,7 @@ namespace MajdataViewX.Managers
                 var cmd =
                     $"{FfmpegEncoder.Binary} -hide_banner -loglevel error {seek}{FfmpegEncoder.HwDecodePrefix}-i {quoted} " +
                     $"-vf scale={Width}:{Height},vflip " +
-                    $"-f rawvideo -pix_fmt rgba -vcodec rawvideo -";
+                    $"-f rawvideo -pix_fmt {_pixelFormat} -vcodec rawvideo -";
                 _proc = FFmpegPipe.SpawnIo(cmd);
                 if (!_proc.IsValid) return false;
 
@@ -334,7 +341,7 @@ namespace MajdataViewX.Managers
             if (pub == _consumed)
                 return; // nothing new since the last upload
             _texture.LoadRawTextureData(_buffers[pub]);
-            _texture.Apply();
+            _texture.Apply(false);
             _consumed = pub;
             if ((++_dbgFrameUploads & 255) == 0)
                 Debug.Log($"[dbg][video] UpdateFrame uploads={_dbgFrameUploads}");
