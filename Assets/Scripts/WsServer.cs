@@ -33,6 +33,10 @@ namespace MajdataViewX
         {
             QualitySettings.vSyncCount = 1;
 
+            // Debug log lines stay for field diagnostics; their stack-trace
+            // capture (managed method names) is not worth the per-call cost.
+            Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
+
             // Use port-based constructor: IL2CPP trimming removes the 'ws://' scheme
             // from System.Uri, so the URL-based constructor throws
             // ArgumentException: 'A relative URI' on Linux (works fine on Windows/.NET).
