@@ -3,6 +3,7 @@ using MajdataViewX.Managers;
 using MajdataViewX.Types.Input;
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Jobs;
@@ -49,6 +50,101 @@ namespace MajdataViewX.Utils
 
     public static class CoverageSolver
     {
+        private static readonly Dictionary<string, CoverResult> _memo = new();
+        private static bool _inBatch;
+        private static NativeArray<float2> _pooledPoints;
+        private static NativeArray<float> _pooledRadii;
+        private static NativeArray<BurstGroup> _pooledGroups;
+        private static NativeArray<CoverResult> _pooledResult;
+
+        /// <summary>
+        /// Opens a load batch: clears the memo and enables TempJob pooling
+        /// across Solve calls. Must pair with EndLoadBatch.
+        /// </summary>
+        public static void BeginLoadBatch()
+        {
+            _memo.Clear();
+            FreePool();
+            _inBatch = true;
+        }
+
+        public static void EndLoadBatch()
+        {
+            _inBatch = false;
+            FreePool();
+        }
+
+        private static void FreePool()
+        {
+            if (_pooledPoints.IsCreated) _pooledPoints.Dispose();
+            if (_pooledRadii.IsCreated) _pooledRadii.Dispose();
+            if (_pooledGroups.IsCreated) _pooledGroups.Dispose();
+            if (_pooledResult.IsCreated) _pooledResult.Dispose();
+        }
+
+        private static void EnsurePool(int pointCount, int groupCount)
+        {
+            if (!_pooledPoints.IsCreated || _pooledPoints.Length < pointCount)
+            {
+                if (_pooledPoints.IsCreated) _pooledPoints.Dispose();
+                _pooledPoints = new NativeArray<float2>(pointCount, Allocator.Persistent);
+            }
+            if (!_pooledRadii.IsCreated || _pooledRadii.Length < pointCount)
+            {
+                if (_pooledRadii.IsCreated) _pooledRadii.Dispose();
+                _pooledRadii = new NativeArray<float>(pointCount, Allocator.Persistent);
+            }
+            if (!_pooledGroups.IsCreated || _pooledGroups.Length < groupCount)
+            {
+                if (_pooledGroups.IsCreated) _pooledGroups.Dispose();
+                _pooledGroups = new NativeArray<BurstGroup>(groupCount, Allocator.Persistent);
+            }
+            if (!_pooledResult.IsCreated)
+                _pooledResult = new NativeArray<CoverResult>(1, Allocator.Persistent);
+        }
+
+        private static string BuildKey(
+            IReadOnlyList<float2> points,
+            IReadOnlyList<float> pointRadii,
+            IReadOnlyList<Group> groups,
+            float maxRadius,
+            bool allowSlide)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append(BitConverter.SingleToInt32Bits(maxRadius).ToString("X8"));
+            sb.Append(allowSlide ? '1' : '0');
+            sb.Append('|');
+            for (int i = 0; i < points.Count; i++)
+            {
+                sb.Append(BitConverter.SingleToInt32Bits(points[i].x).ToString("X8"));
+                sb.Append(BitConverter.SingleToInt32Bits(points[i].y).ToString("X8"));
+                sb.Append(BitConverter.SingleToInt32Bits(pointRadii[i]).ToString("X8"));
+                sb.Append(';');
+            }
+            sb.Append('|');
+            var sorted = new int[8];
+            for (int i = 0; i < groups.Count; i++)
+            {
+                var indices = groups[i].PointIndices;
+                if (indices == null || indices.Length == 0)
+                {
+                    sb.Append("-,");
+                    continue;
+                }
+                if (indices.Length > sorted.Length)
+                    sorted = new int[indices.Length];
+                Array.Copy(indices, sorted, indices.Length);
+                Array.Sort(sorted, 0, indices.Length);
+                for (int k = 0; k < indices.Length; k++)
+                {
+                    sb.Append(sorted[k]);
+                    sb.Append('.');
+                }
+                sb.Append(',');
+            }
+            return sb.ToString();
+        }
+
         internal struct BurstGroup
         {
             public ulong PointMask;
@@ -75,57 +171,97 @@ namespace MajdataViewX.Utils
             if (pointRadii == null || pointRadii.Count != n)
                 throw new ArgumentException("Point radii count must match points count.", nameof(pointRadii));
 
-            var nativePoints = new NativeArray<float2>(n, Allocator.TempJob);
-            var nativePointRadii = new NativeArray<float>(n, Allocator.TempJob);
-            var nativeGroups = new NativeArray<BurstGroup>(groups.Count, Allocator.TempJob);
-            var resultArr = new NativeArray<CoverResult>(1, Allocator.TempJob);
+            // Identical sensor sets repeat across timings constantly; the
+            // solver is deterministic, so exact-bit memoization is safe.
+            var key = BuildKey(points, pointRadii, groups, maxRadius, allowSlide);
+            if (_memo.TryGetValue(key, out var cached))
+                return cached;
 
-            try
+            CoverResult result;
+            if (_inBatch)
             {
-                for (int i = 0; i < n; i++)
-                {
-                    nativePoints[i] = points[i];
-                    nativePointRadii[i] = pointRadii[i];
-                }
-
-                for (int i = 0; i < groups.Count; i++)
-                {
-                    ulong mask = 0;
-                    if (groups[i].PointIndices != null)
-                    {
-                        foreach (int idx in groups[i].PointIndices)
-                        {
-                            if (idx >= 0 && idx < n)
-                                mask |= (1ul << idx);
-                        }
-                    }
-                    int total = groups[i].PointIndices?.Length ?? 0;
-                    nativeGroups[i] = new BurstGroup
-                    {
-                        PointMask = mask,
-                        RequiredCount = total / 2 + 1
-                    };
-                }
-
-                var job = new SolveJob
+                EnsurePool(n, groups.Count);
+                var nativePoints = _pooledPoints.GetSubArray(0, n);
+                var nativePointRadii = _pooledRadii.GetSubArray(0, n);
+                var nativeGroups = _pooledGroups.GetSubArray(0, groups.Count);
+                FillInputs(points, pointRadii, groups, nativePoints, nativePointRadii, nativeGroups);
+                new SolveJob
                 {
                     Points = nativePoints,
                     PointRadii = nativePointRadii,
                     Groups = nativeGroups,
                     MaxRadius = maxRadius,
                     AllowSlide = allowSlide,
-                    Result = resultArr
-                };
-                job.Run();
-
-                return resultArr[0];
+                    Result = _pooledResult
+                }.Run();
+                result = _pooledResult[0];
             }
-            finally
+            else
             {
-                nativePoints.Dispose();
-                nativePointRadii.Dispose();
-                nativeGroups.Dispose();
-                resultArr.Dispose();
+                var nativePoints = new NativeArray<float2>(n, Allocator.TempJob);
+                var nativePointRadii = new NativeArray<float>(n, Allocator.TempJob);
+                var nativeGroups = new NativeArray<BurstGroup>(groups.Count, Allocator.TempJob);
+                var resultArr = new NativeArray<CoverResult>(1, Allocator.TempJob);
+
+                try
+                {
+                    FillInputs(points, pointRadii, groups, nativePoints, nativePointRadii, nativeGroups);
+                    new SolveJob
+                    {
+                        Points = nativePoints,
+                        PointRadii = nativePointRadii,
+                        Groups = nativeGroups,
+                        MaxRadius = maxRadius,
+                        AllowSlide = allowSlide,
+                        Result = resultArr
+                    }.Run();
+
+                    result = resultArr[0];
+                }
+                finally
+                {
+                    nativePoints.Dispose();
+                    nativePointRadii.Dispose();
+                    nativeGroups.Dispose();
+                    resultArr.Dispose();
+                }
+            }
+
+            _memo[key] = result;
+            return result;
+        }
+
+        private static void FillInputs(
+            IReadOnlyList<float2> points,
+            IReadOnlyList<float> pointRadii,
+            IReadOnlyList<Group> groups,
+            NativeArray<float2> nativePoints,
+            NativeArray<float> nativePointRadii,
+            NativeArray<BurstGroup> nativeGroups)
+        {
+            for (int i = 0; i < points.Count; i++)
+            {
+                nativePoints[i] = points[i];
+                nativePointRadii[i] = pointRadii[i];
+            }
+
+            for (int i = 0; i < groups.Count; i++)
+            {
+                ulong mask = 0;
+                if (groups[i].PointIndices != null)
+                {
+                    foreach (int idx in groups[i].PointIndices)
+                    {
+                        if (idx >= 0 && idx < points.Count)
+                            mask |= (1ul << idx);
+                    }
+                }
+                int total = groups[i].PointIndices?.Length ?? 0;
+                nativeGroups[i] = new BurstGroup
+                {
+                    PointMask = mask,
+                    RequiredCount = total / 2 + 1
+                };
             }
         }
 

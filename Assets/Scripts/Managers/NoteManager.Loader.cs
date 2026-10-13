@@ -74,13 +74,15 @@ namespace MajdataViewX.Managers
                     loadedTouches[i] = new();
 
 
-            ConfigureRenderCapacity(chart);
-
+            CoverageSolver.BeginLoadBatch();
 
             foreach (var timing in chart.Timings)
             {
                 LoadTiming(timing);
             }
+
+            ConfigureRenderCapacity(chart);
+            CoverageSolver.EndLoadBatch();
 
 
 
