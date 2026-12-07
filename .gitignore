@@ -68,3 +68,12 @@ Assets/Plugins/UniTask/
 
 # Build outputs
 /dist/
+
+!Assets/StreamingAssets/SFX/
+!Assets/StreamingAssets/Skin/
+Record/
+
+# Standalone validation harness
+/Tests/**/bin/
+/Tests/**/obj/
+!/Tests/**/*.csproj

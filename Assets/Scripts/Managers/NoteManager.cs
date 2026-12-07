@@ -193,7 +193,7 @@ namespace MajdataViewX.Managers
             var noteCount = 0;
             foreach (var timing in chart.Timings)
             {
-                noteCount += timing.Notes.Length;
+                noteCount += (int)timing.NotesCount;
             }
             var lastNoteTime = chart.Timings[^1].Time;
 
@@ -342,7 +342,7 @@ namespace MajdataViewX.Managers
 
             unsafe
             {
-                _djAutoSim.Step(_timeProvider.NoteTime, new DJAutoSim.SimContext
+                _djAutoSim.Step((float)_timeProvider.NoteTime, new DJAutoSim.SimContext
                 {
                     Taps = taps,
                     Holds = holds,
@@ -436,7 +436,7 @@ namespace MajdataViewX.Managers
                 int touchBegin, touchEnd, thBegin, thEnd, eachBegin, eachEnd;
                 if (_timeProvider.IsStart)
                 {
-                    var noteTime = _timeProvider.NoteTime;
+                    var noteTime = (float)_timeProvider.NoteTime;
                     var fakeNow = MajBurst.TimeData.FakeNoteTime;
                     var tapLead = ApproachLead(TAP_APPROACH_SPAN, NoteHelper.Settings.TapSpeed * _minTapHSpeed);
                     var touchLead = TouchApproachLead(NoteHelper.Settings.TouchSpeed, _minTouchHSpeed);
@@ -676,9 +676,11 @@ namespace MajdataViewX.Managers
             }
         }
 
-        void OnDestroy()
+        unsafe void OnDestroy()
         {
             _prevChain.Complete();
+            if (slideAreaPool != null) UnsafeUtility.Free(slideAreaPool, Allocator.Persistent);
+            if (slidePosePool != null) UnsafeUtility.Free(slidePosePool, Allocator.Persistent);
             DisposeRenderGroups();
 
             _noteUvsBuffer?.Dispose();

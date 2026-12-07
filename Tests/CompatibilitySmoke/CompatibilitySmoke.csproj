@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>UNITY_STANDALONE_LINUX</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Assets/Scripts/Types/MajWs/*.cs" />
+    <Compile Include="../../Assets/Scripts/Types/MajSetting/**/*.cs" />
+    <Compile Include="../../Assets/Scripts/Types/Protocol/*.cs" />
+    <Compile Include="../../Assets/Scripts/Types/Rendering/ExportQuality.cs" />
+    <Compile Include="../../Assets/Scripts/Types/UIType.cs" />
+    <Compile Include="../../Assets/Scripts/Types/Audio/*.cs" />
+    <Compile Include="../../Assets/Scripts/Utils/BassHelper.cs" />
+    <Compile Include="../../Assets/Scripts/Utils/WireFrame.cs" />
+    <Reference Include="ManagedBass"><HintPath>../../Assets/Packages/ManagedBass.4.0.2/lib/netstandard2.0/ManagedBass.dll</HintPath></Reference>
+    <Reference Include="ManagedBass.Opus"><HintPath>../../Assets/Packages/ManagedBass.Opus.4.0.2/lib/netstandard2.0/ManagedBass.Opus.dll</HintPath></Reference>
+    <Reference Include="ManagedBass.Aac"><HintPath>../../Assets/Packages/ManagedBass.Aac.4.0.2/lib/netstandard2.0/ManagedBass.Aac.dll</HintPath></Reference>
+    <Reference Include="Cimai"><HintPath>../../Assets/Packages/Cimai.1.2.0/lib/netstandard2.1/Cimai.dll</HintPath></Reference>
+    <Reference Include="MajProtocol.Standard"><HintPath>../../Assets/Packages/MajProtocol.Standard.2.0.1/lib/netstandard2.1/MajProtocol.Standard.dll</HintPath></Reference>
+    <NewtonsoftBinary Include="../../Library/PackageCache/com.unity.nuget.newtonsoft-json@*/Runtime/Newtonsoft.Json.dll" />
+    <Reference Include="Newtonsoft.Json"><HintPath>@(NewtonsoftBinary)</HintPath></Reference>
+    <None Include="../../Assets/Packages/Cimai.1.2.0/runtimes/linux-x64/native/libcimai.so" Link="libcimai.so" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../Assets/Plugins/Un4seen.Bass/Linux/x64/*.so" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

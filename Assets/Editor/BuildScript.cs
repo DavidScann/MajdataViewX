@@ -20,13 +20,14 @@ public static class BuildScript
         var outputPath = Environment.GetEnvironmentVariable("BUILD_OUTPUT_PATH") ?? "build/Linux/MajdataViewX";
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
 
-        // Windows builds use the Mono backend (the Windows Build Support (Mono)
-        // module has no IL2CPP toolchain); Linux keeps IL2CPP.
+        // Linux follows upstream CoreCLR. Other targets keep their existing backend.
         var namedTarget = NamedBuildTarget.Standalone;
-        var useIl2Cpp = target is BuildTarget.StandaloneLinux64 or BuildTarget.StandaloneOSX;
+        var useCoreClr = target == BuildTarget.StandaloneLinux64;
+        var useIl2Cpp = target == BuildTarget.StandaloneOSX;
         PlayerSettings.SetScriptingBackend(
             namedTarget,
-            useIl2Cpp ? ScriptingImplementation.IL2CPP : ScriptingImplementation.Mono2x);
+            useCoreClr ? (ScriptingImplementation)Enum.Parse(typeof(ScriptingImplementation), "CoreCLR", true)
+                : useIl2Cpp ? ScriptingImplementation.IL2CPP : ScriptingImplementation.Mono2x);
 
         if (useIl2Cpp)
         {
@@ -36,13 +37,13 @@ public static class BuildScript
             if (string.IsNullOrEmpty(il2cppConfig) || il2cppConfig == "release")
             {
                 PlayerSettings.SetIl2CppCompilerConfiguration(
-                    BuildTargetGroup.Standalone,
+                    namedTarget,
                     Il2CppCompilerConfiguration.Release);
             }
             else if (il2cppConfig == "master")
             {
                 PlayerSettings.SetIl2CppCompilerConfiguration(
-                    BuildTargetGroup.Standalone,
+                    namedTarget,
                     Il2CppCompilerConfiguration.Master);
             }
         }

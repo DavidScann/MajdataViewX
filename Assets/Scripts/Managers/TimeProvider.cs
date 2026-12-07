@@ -1,10 +1,17 @@
+#if UNITY_STANDALONE_WIN || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_EDITOR
+#define SHM_USABLE
+#endif
+
 using Cimai;
 using MajdataViewX.Base;
-using MajdataViewX.Types.Enums;
+using MajdataViewX.Types.Protocol;
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+#if SHM_USABLE
+using EasyShm;
+#endif
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -16,194 +23,174 @@ namespace MajdataViewX.Managers
 {
     public class TimeProvider : MonoBehaviour
     {
+        // TODO: 审阅三方时间轴同步怎么个事儿，然后给它测稳了。。对play的ffmpeg应该要提交一个pr，，
         public bool IsStart { get; private set; }
         public bool IsRecord { get; private set; }
 
         //audio get this value
-        public float AudioTime { get; private set; }
+        public double AudioTime { get; private set; }
         //notes get this value
-        public float NoteTime { get; private set; }
-        public float FakeNoteTime => TimeData.GetPositionAtTime(NoteTime);
-        public float CurrentSpeed => IsRecord ? Time.timeScale : speed;
+        public double NoteTime { get; private set; }
+        public float CurrentSpeed => IsRecord ? Time.timeScale : _speed;
 
-        private static NativeList<(float time, float sVeloc)> SVList = new(20, Allocator.Persistent);
-        private static NativeArray<(float k, float b)> SVFuncArgs;
+        private NativeList<(float time, float sVeloc)> _svList = new(20, Allocator.Persistent);
+        private NativeArray<(float k, float b)> _svFuncArgs;
 
-        /// <summary>
-        /// True when the loaded SV tables contain a negative scroll velocity.
-        /// Negative SV breaks fake-time monotonicity, so the render-window
-        /// binary searches fall back to full future scans while set.
-        /// </summary>
         public static bool SVHasNegative;
+        public float FakeNoteTime => TimeData.GetPositionAtTime((float)NoteTime);
+        private MemoryMappedFile _legacyMap;
+        private MemoryMappedViewAccessor _legacyClock;
 
-        private double startRealtime; //the beginning of the program is 0
-        private float startAt; //the beginning of the audio is 0
-        public float offset;
-        private float speed;
-        //for pause and resume
-        private double accumulated;
+        private MemoryMappedViewAccessor LegacyClock
+        {
+            get
+            {
+                if (_legacyClock != null) return _legacyClock;
+                var stream = new FileStream(MajEnv.MmfAudioTimePath, FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.ReadWrite);
+                if (stream.Length < sizeof(float)) stream.SetLength(sizeof(float));
+                _legacyMap = MemoryMappedFile.CreateFromFile(stream, null, sizeof(float),
+                    MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, false);
+                return _legacyClock = _legacyMap.CreateViewAccessor();
+            }
+        }
 
-        // Export (record) mode advances the song timeline by exactly one export
-        // frame per RENDERED frame instead of by wall clock, so the export runs
-        // as fast as the machine can render instead of in real time.
-        private float recordFrameStep = 1f / 60;
+        private double _startAt; //the beginning of the audio is 0
+        private double _offset;
+        private float _speed;
+        /// <summary>录制模式每帧固定的游戏时间步长（speed / fps）；captureFramerate 已按帧计时，不再依赖 Time.timeAsDouble。</summary>
+        private double _recordTime;
+        private double _recordStep;
 
-        private readonly Stopwatch playbackClock = new();
+        private readonly Stopwatch _playbackClock = new();
 
 
 
-        private MemoryMappedFile mmfAudioTime;
-        private MemoryMappedViewAccessor mmvAudioTime;
+#if SHM_USABLE
+        private readonly ISharedMemory<double> _shm =
+            SharedMemory.CreateOrOpen<double>(MajEnv.PlayheadShmName, 1);
+#endif
 
-        public const float SONG_DETAIL_OFFSET = 5f;
+        public const double SONG_DETAIL_OFFSET = 5.0;
 
         private void Awake()
         {
             _timeProvider = this;
             ResetState();
-
-            var mmfAudioTimeFileStream = new FileStream(
-                MajEnv.MmfAudioTimePath,
-                FileMode.OpenOrCreate,
-                FileAccess.ReadWrite,
-                FileShare.ReadWrite
-            );
-            if (mmfAudioTimeFileStream.Length < sizeof(float))
-                mmfAudioTimeFileStream.SetLength(sizeof(float));
-            mmfAudioTime = MemoryMappedFile.CreateFromFile(
-                mmfAudioTimeFileStream,
-                null,
-                sizeof(float),
-                MemoryMappedFileAccess.ReadWrite,
-                HandleInheritability.None,
-                false
-            );
-            mmvAudioTime = mmfAudioTime.CreateViewAccessor();
         }
 
         private void Update()
         {
             TimeData.IsStart = IsStart;
-            TimeData.deltaTime = IsRecord ? recordFrameStep : Time.deltaTime;
+            TimeData.deltaTime = IsRecord ? (float)_recordStep : Time.deltaTime;
             if (!IsStart)
             {
-                mmvAudioTime.Read(0, out float time);
-                AudioTime = time;
-                NoteTime = AudioTime - offset;
-                TimeData.NoteTime = NoteTime;
+#if SHM_USABLE
+                AudioTime = _wsServer != null && _wsServer.UseLegacyClock
+                    ? LegacyClock.ReadSingle(0) : _shm.Span[0];
+#endif
+                NoteTime = AudioTime - _offset;
+                TimeData.NoteTime = (float)NoteTime;
                 return;
             }
 
             if (IsRecord)
-            {
-                // One export frame of song time per rendered frame: export speed
-                // = rendered FPS / export FPS, so faster than real time whenever
-                // the machine can render faster than the export rate.
-                AudioTime += recordFrameStep;
-                NoteTime = AudioTime - offset;
-            }
+                AudioTime = _recordTime += _recordStep;
             else
-            {
-                AudioTime = (float)(startAt + accumulated + playbackClock.Elapsed.TotalSeconds * speed);
-                NoteTime = AudioTime - offset;
-            }
+                AudioTime = _startAt + _playbackClock.Elapsed.TotalSeconds * _speed;
 
-            mmvAudioTime.Write(0, AudioTime);
+#if SHM_USABLE
+            _shm.Span[0] = AudioTime;
+            if (_wsServer != null && _wsServer.UseLegacyClock)
+                LegacyClock.Write(0, (float)AudioTime);
+#endif
 
-            TimeData.NoteTime = NoteTime;
+            NoteTime = AudioTime - _offset;
+            TimeData.NoteTime = (float)NoteTime;
         }
 
         public unsafe void LoadSV(ReadOnlySpan<SimaiTiming> commaTimings)
         {
-            SVList.Clear();
+            _svList.Clear();
             SVHasNegative = false;
-            if (SVFuncArgs.IsCreated) SVFuncArgs.Dispose();
+            TimeData.SVListLength = 0;
+            TimeData.SVFuncArgsLength = 0;
+            if (_svFuncArgs.IsCreated) _svFuncArgs.Dispose();
             foreach (var timing in commaTimings)
             {
-                if (SVList.Length == 0 || SVList[^1].sVeloc != timing.SVeloc)
+                if (_svList.Length == 0 || !Mathf.Approximately(_svList[^1].sVeloc, timing.SVeloc))
                 {
-                    SVList.Add(((float)timing.Time, timing.SVeloc));
-                    if (timing.SVeloc < 0f) SVHasNegative = true;
+                    _svList.Add(((float)timing.Time, timing.SVeloc));
+                    if (timing.SVeloc < 0) SVHasNegative = true;
                 }
             }
-            if (SVList.Length == 0)
+            if (_svList.Length == 0)
             {
                 _noteManager?.RebakeFakeTimes();
                 return;
             }
 
-            SVFuncArgs = new(SVList.Length + 1, Allocator.Persistent);
+            _svFuncArgs = new(_svList.Length + 1, Allocator.Persistent);
 
-            float pos = 0f;
-            float lastTime = 0f;
-            float lastSpeed = 1f;
+            var pos = 0f;
+            var lastTime = 0f;
+            var lastSpeed = 1f;
 
-            SVFuncArgs[0] = (1, 0);
+            _svFuncArgs[0] = (1, 0);
 
-            for (var i = 0; i < SVList.Length; i++)
+            for (var i = 0; i < _svList.Length; i++)
             {
-                var (time, sveloc) = SVList[i];
+                var (time, sveloc) = _svList[i];
                 pos += lastSpeed * (time - lastTime);
 
                 // 使用当前点的时间和当前新的速度构建往后的运动方程
-                SVFuncArgs[i + 1] = (sveloc, pos - sveloc * time);
+                _svFuncArgs[i + 1] = (sveloc, pos - sveloc * time);
                 lastTime = time;
                 lastSpeed = sveloc;
             }
 
-            TimeData.__SVListPtr = SVList.GetUnsafeReadOnlyPtr();
-            TimeData.__SVListLength = SVList.Length;
-            TimeData.__SVFuncArgsPtr = SVFuncArgs.GetUnsafeReadOnlyPtr();
-            TimeData.__SVFuncArgsLength = SVFuncArgs.Length;
-
+            TimeData.SVListPtr = _svList.GetUnsafeReadOnlyPtr();
+            TimeData.SVListLength = _svList.Length;
+            TimeData.SVFuncArgsPtr = _svFuncArgs.GetUnsafeReadOnlyPtr();
+            TimeData.SVFuncArgsLength = _svFuncArgs.Length;
             _noteManager?.RebakeFakeTimes();
         }
 
-        public void SetStartTime(double _startAt, double _offset, float _speed, PlaybackMode mode, int fps = 60)
+        public void SetOffset(double offset) => _offset = offset;
+        public void SetStartTime(double startAt, float speed, PlaybackMode mode, int fps = 60)
         {
-            IsRecord = false;
-            AudioTime = 0f;
-            NoteTime = 0f;
-            accumulated = 0f;
-            playbackClock.Reset();
-            Time.timeScale = 1f;
+            ResetState();
 
-            startAt = (float)_startAt;
-            offset = (float)_offset;
-            speed = _speed;
+            _startAt = startAt;
+            _speed = speed;
 
             switch (mode)
             {
                 case PlaybackMode.Normal:
                     {
-                        speed = _speed;
+                        _speed = speed;
                         Time.captureFramerate = 0;
-                        playbackClock.Restart();
+                        _playbackClock.Restart();
                     }
                     break;
                 case PlaybackMode.IncludeOp:
                     {
-                        startAt -= SONG_DETAIL_OFFSET;
-                        speed = _speed;
+                        _startAt -= SONG_DETAIL_OFFSET;
+                        _speed = speed;
                         Time.captureFramerate = 0;
-                        playbackClock.Restart();
+                        _playbackClock.Restart();
                     }
                     break;
                 case PlaybackMode.Record:
                     {
                         IsRecord = true;
-                        startRealtime = Time.timeAsDouble;
-                        startAt -= SONG_DETAIL_OFFSET;
-                        Time.timeScale = _speed;
-                        // Frame-count driven: each rendered frame advances the
-                        // timeline by one export frame. captureFramerate would
-                        // pace rendering to real time, so leave it 0 and instead
-                        // pin deltaTime via captureDeltaTime so animators advance
-                        // one export frame per rendered frame too.
-                        Time.captureFramerate = 0;
-                        Time.captureDeltaTime = 1f / Mathf.Max(fps, 1);
-                        recordFrameStep = 1f / Mathf.Max(fps, 1);
-                        AudioTime = startAt;
+                        _startAt -= SONG_DETAIL_OFFSET;
+                        // 固定步进：一帧渲染就推进 speed/fps 的游戏时间，和视频帧号严格 1:1，
+                        // 不受真实渲染速度与 timeScale 组合语义影响。
+                        _recordStep = Mathf.Max(speed, 0.01f) / (double)Mathf.Max(1, fps);
+                        _recordTime = _startAt - _recordStep;
+                        Time.timeScale = speed;
+                        Time.captureFramerate = fps;
                     }
                     break;
             }
@@ -213,56 +200,41 @@ namespace MajdataViewX.Managers
             Update();
         }
 
+
         public void Pause()
         {
             if (!IsStart) return;
-
-            var now = IsRecord ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
-            accumulated += IsRecord
-                ? now - startRealtime
-                : playbackClock.Elapsed.TotalSeconds * speed;
-
-            playbackClock.Reset();
+            _startAt = AudioTime;
+            _playbackClock.Reset();
             IsStart = false;
-        }
-
-        public void Resume(float? _speed)
-        {
-            if (_speed != null) speed = _speed.Value;
-            if (IsStart) return;
-
-            if (IsRecord)
-                startRealtime = Time.timeAsDouble;
-            else
-                playbackClock.Restart();
-
-            IsStart = true;
         }
 
         public void ResetState()
         {
+            // 注释掉的为停止时要保留的状态
             IsStart = false;
             IsRecord = false;
-            AudioTime = 0f;
-            NoteTime = 0f;
-            startRealtime = 0f;
-            startAt = 0f;
-            offset = 0f;
-            accumulated = 0f;
-            speed = 1f;
-            playbackClock.Reset();
+            //AudioTime = 0f;
+            //NoteTime = 0f;
+            _startAt = 0f;
+            //_offset = 0f;
+            _speed = 1f;
+            _recordStep = 0f;
+            _recordTime = 0;
+            _playbackClock.Reset();
             Time.timeScale = 1f;
             Time.captureFramerate = 0;
-            Time.captureDeltaTime = 0;
         }
 
         private void OnDestroy()
         {
-            mmvAudioTime?.Dispose();
-            mmfAudioTime?.Dispose();
-
-            if (SVList.IsCreated) SVList.Dispose();
-            if (SVFuncArgs.IsCreated) SVFuncArgs.Dispose();
+            _legacyClock?.Dispose();
+            _legacyMap?.Dispose();
+#if SHM_USABLE
+            _shm.Dispose();
+#endif
+            if (_svList.IsCreated) _svList.Dispose();
+            if (_svFuncArgs.IsCreated) _svFuncArgs.Dispose();
         }
     }
 
@@ -272,23 +244,19 @@ namespace MajdataViewX.Managers
         public bool IsStart;
         public float NoteTime;
         public readonly float FakeNoteTime => GetPositionAtTime(NoteTime);
-        // 存在减少late的隐秘指令
-        public readonly float DJAutoTime => TimeData.NoteTime + 0.01f;
 
         /// <summary>
         /// 录制模式时恒为FRAME_LENGTH_SEC，因此无法与Time.xxx配合使用！！！
         /// </summary>
         public float deltaTime;
 
-        // public NativeList<(float time, float sVeloc)> SVList;
-        // public NativeArray<(float k, float b)> SVFuncArgs;
-        public unsafe void* __SVListPtr;
-        public int __SVListLength;
-        public unsafe void* __SVFuncArgsPtr;
-        public int __SVFuncArgsLength;
+        public unsafe void* SVListPtr;
+        public int SVListLength;
+        public unsafe void* SVFuncArgsPtr;
+        public int SVFuncArgsLength;
 
-        readonly unsafe ReadOnlySpan<(float time, float sVeloc)> SVList => new(__SVListPtr, __SVListLength);
-        readonly unsafe ReadOnlySpan<(float k, float b)> SVFuncArgs => new(__SVFuncArgsPtr, __SVFuncArgsLength);
+        private readonly unsafe ReadOnlySpan<(float time, float sVeloc)> SVList => new(SVListPtr, SVListLength);
+        private readonly unsafe ReadOnlySpan<(float k, float b)> SVFuncArgs => new(SVFuncArgsPtr, SVFuncArgsLength);
 
 
         public readonly float GetPositionAtTime(float t)
@@ -301,11 +269,11 @@ namespace MajdataViewX.Managers
                 return SVFuncArgs[^1].k * t + SVFuncArgs[^1].b;
 
             // 二分查找
-            int low = 0;
-            int high = SVList.Length - 1;
+            var low = 0;
+            var high = SVList.Length - 1;
             while (low <= high)
             {
-                int mid = (low + high) >> 1;
+                var mid = (low + high) >> 1;
                 if (t < SVList[mid].time)
                 {
                     if (mid == 0 || t >= SVList[mid - 1].time) return SVFuncArgs[mid].k * t + SVFuncArgs[mid].b;

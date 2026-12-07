@@ -1,4 +1,5 @@
 using MajdataViewX.Types.Enums;
+using MajdataViewX.Types.Protocol;
 using Newtonsoft.Json;
 
 #nullable enable

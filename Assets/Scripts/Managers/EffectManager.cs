@@ -40,7 +40,7 @@ namespace MajdataViewX.Managers
         private readonly bool[] _holdActive = new bool[EFFECT_COUNT];
         private readonly Color[] _lastHoldingColor = new Color[EFFECT_COUNT];
         private readonly bool[] _hasHoldingColor = new bool[EFFECT_COUNT];
-        private readonly MaterialPropertyBlock _holdMpb = new();
+        private MaterialPropertyBlock _holdMpb = null!;
 
         private readonly GameObject[] _touchEffects = new GameObject[EFFECT_COUNT];
         private readonly Animator[] _touchAnimators = new Animator[EFFECT_COUNT];
@@ -67,6 +67,7 @@ namespace MajdataViewX.Managers
         private void Awake()
         {
             _effectManager = this;
+            _holdMpb = new MaterialPropertyBlock();
         }
 
         private void Start()

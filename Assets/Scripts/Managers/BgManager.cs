@@ -1,22 +1,23 @@
-﻿#nullable enable
+#nullable enable
 
 
-using MajdataViewX.Native;
 using MajdataViewX.Utils;
 using System;
-using System.Collections;
-using System.IO;
-using System.Threading.Tasks;
+using Cysharp.Threading.Tasks;
+using MajdataPlay.FFmpeg;
 using UnityEngine;
-using UnityEngine.Serialization;
 using UnityEngine.UI;
-using UnityEngine.Video;
 
-using static MajdataViewX.Base.MajBurst;
 using static MajdataViewX.Base.MajCtx;
 
 namespace MajdataViewX.Managers
 {
+    /// <summary>
+    /// Background管理全链路非常简单：Load->Show
+    /// Load不必说了，Show的时候会根据存在与否显示视频/图片
+    /// Show分成ShowRenderer和Show本体两个部分，它们被安排在了
+    /// Show本体部分中的正确位置，而不需要另外调用。
+    /// </summary>
     public class BgManager : MonoBehaviour
     {
         [SerializeField]
@@ -30,44 +31,35 @@ namespace MajdataViewX.Managers
         private Material circledBgMaterial = null!;
         private static readonly int RadiusID = Shader.PropertyToID("_Radius");
 
-        [FormerlySerializedAs("ResizeBg")] public bool resizeBg;
-
         private RawImage _jacketImage = null!;
         private GameObject _songDetail = null!;
         private static readonly int ShowHash = Animator.StringToHash("show");
-        private Animator _detailAnim = null!;
-        private SpriteRenderer _spriteRender = null!;
-        private VideoPlayer _videoPlayer = null!;
+        private Animator _songDetailAnim = null!;
 
-        private float _smoothRDelta;
+        /// <summary>Cover layer shown while no video frame is available.</summary>
+        [SerializeField]
+        private Image coverRenderer = null!;
+        private Sprite? _cover;
+        private Vector3 _coverDefaultScale;
+        private Vector2 _coverDefaultSize;
 
-        private const float CIRCLED_SCALE_X = 1.1f;
+        /// <summary>Video layer that receives the player output.</summary>
+        [SerializeField]
+        private RawImage videoRenderer = null!;
+        private FFmpegVideoPlayer _videoPlayer = null!;
+        private Func<double> _videoClock = null!;
+        public bool FullScreenBg { get; set; }
         private const float FULLSCREEN_SCALE_X = 1.777f;
+        private const int VIDEO_LOAD_TIMEOUT_SECONDS = 15;
+        /// <summary>Invalidates pending video loads so a newer background, or none, owns the display.</summary>
+        private int _videoLoadVersion;
+        private double _previewPosition = double.NaN;
 
-        private Sprite? Bg { get; set; }
-        private string? VideoUrl { get; set; }
 
-        public static bool HasBg;
-        public static bool HasVideo;
-        public bool IsBgLoaded => !HasBg || Bg != null;
-        public bool IsVideoLoaded => !HasVideo || !string.IsNullOrWhiteSpace(VideoUrl);
-
-        private static Sprite? _emptySprite;
-        private bool _videoPaused;
-
-        private BgVideoPipe? videoPipe;
-
-        // Preloaded while the chart loads so pressing play starts the video
-        // instantly instead of probing + spawning ffmpeg on the play path.
-        private BgVideoPipe? _idlePipe;
-        private (int Width, int Height, double Fps)? _probedInfo;
-        private Task? _preloadTask;
-        private int _preloadGeneration;
-
-        private double _recordLastRealTime;
-
-        private string? VideoPath;
-        private bool _resizeBg;
+        public bool HasCover { get; set; }
+        public bool HasVideo { get; set; }
+        public bool IsCoverLoaded => !HasCover || _cover != null;
+        public bool IsVideoLoaded => !HasVideo || _videoPlayer.IsPrepared;
 
         private void Awake()
         {
@@ -79,388 +71,345 @@ namespace MajdataViewX.Managers
             _jacketImage = GameObject.Find("Jacket").GetComponent<RawImage>();
             _songDetail = GameObject.Find("CanvasSongDetail");
             _songDetail.SetActive(false);
+            _songDetailAnim = _songDetail.GetComponent<Animator>();
 
-            _spriteRender = GetComponent<SpriteRenderer>();
-            _videoPlayer = GetComponent<VideoPlayer>();
-            _detailAnim = _songDetail.GetComponent<Animator>();
+            _coverDefaultScale = coverRenderer.transform.localScale;
+            _coverDefaultSize = coverRenderer.rectTransform.sizeDelta;
 
-            _emptySprite = Sprite.Create(new Texture2D(1080, 1080), new Rect(0, 0, 1080, 1080), new Vector2(0.5f, 0.5f));
+            _videoPlayer = GetComponent<FFmpegVideoPlayer>();
+            _videoPlayer.TextureChanged += OnVideoTextureChanged;
+            _videoPlayer.ErrorReceived += OnVideoError;
+            _videoClock = () => _timeProvider.AudioTime;
 
-            if (fullscreenBgMaterial == null)
-                Debug.LogWarning("[BgManager] fullscreenBgMaterial is not linked in the scene; fullscreen video background falls back to the default sprite material.");
+            ShowCover();
         }
+
+        /// <summary>视频时钟：主线程每帧更新的 AudioTime，解码线程读它不会碰 Unity API。</summary>
 
         private void Update()
         {
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            if (videoPipe != null)
-            {
-                videoPipe.UpdateFrame();
-                if (_spriteRender.sprite != videoPipe.Sprite)
-                    _spriteRender.sprite = videoPipe.Sprite;
-                return;
-            }
-#endif
+            // 离线导出里游戏时间按帧推进、与墙钟脱钩，让播放器跟着游戏时间走；
+            // 否则只能靠 PlaybackRate 追按墙钟推进的视频，误差一大就被压到 1/16，画面像停住。
+            var offline = Time.captureFramerate != 0;
+            _videoPlayer.MediaClock = offline ? _videoClock : null;
 
-            if (HasVideo && _videoPaused)
+            if (!_timeProvider.IsStart)
             {
-                _videoPlayer.time = _timeProvider.AudioTime;
-                _videoPlayer.Play();
-                _videoPlayer.Pause();
+                var position = Math.Max(0, _timeProvider.AudioTime);
+                if (HasVideo && _videoPlayer.IsPrepared && position != _previewPosition)
+                {
+                    _previewPosition = position;
+                    _videoPlayer.TimeSeconds = position;
+                }
                 return;
             }
-            var delta = (float)_videoPlayer.clockTime - _timeProvider.AudioTime;
-            _smoothRDelta += (Time.unscaledDeltaTime - _smoothRDelta) * 0.01f;
+            _previewPosition = double.NaN;
             if (_timeProvider.AudioTime < 0) return;
 
-            if (_timeProvider.IsRecord)
+            var delta = (float)_videoPlayer.TimeSeconds - _timeProvider.AudioTime;
+            // 录制时位置已由游戏时间推进，基准倍率是 1；闭环保留，用来吸收素材偏移与解码滞后。
+            var speed = offline ? 1f : _timeProvider.CurrentSpeed;
+            SetPlaybackRate(delta switch
             {
-                // Export advances the song timeline by frame count and can run
-                // faster than real time. Track it with playbackSpeed (VideoPlayer
-                // caps at 16x); beyond that, seek directly.
-                // Time.unscaledDeltaTime is pinned by Time.captureDeltaTime during
-                // export, so measure real time via realtimeSinceStartupAsDouble.
-                var now = Time.realtimeSinceStartupAsDouble;
-                var realTimeStep = (float)(now - _recordLastRealTime);
-                _recordLastRealTime = now;
-                var songSpeed = realTimeStep > 0.0001f
-                    ? TimeData.deltaTime / realTimeStep
-                    : 1f;
-                if (songSpeed <= 16f)
-                {
-                    _videoPlayer.playbackSpeed = Mathf.Clamp(songSpeed, 0.05f, 16f);
-                }
-                else if (Mathf.Abs(delta) > 0.05f)
-                {
-                    _videoPlayer.time = Mathf.Max(0, _timeProvider.AudioTime);
-                }
-                return;
-            }
-
-            var realSpeed = Time.deltaTime / _smoothRDelta;
-
-            if (Time.captureFramerate != 0)
-            {
-                _videoPlayer.playbackSpeed = realSpeed - delta;
-                return;
-            }
-
-            if (delta < -0.01f)
-                _videoPlayer.playbackSpeed = _timeProvider.CurrentSpeed + 0.2f;
-            else if (delta > 0.01f)
-                _videoPlayer.playbackSpeed = _timeProvider.CurrentSpeed - 0.2f;
-            else
-                _videoPlayer.playbackSpeed = _timeProvider.CurrentSpeed;
+                < -0.1f => speed + 0.2f,
+                > 0.1f => speed - 0.2f,
+                _ => speed
+            });
         }
+
+        private void SetPlaybackRate(float rate)
+        {
+            var clamped = Mathf.Clamp(float.IsNaN(rate) ? 1f : rate, 0.0625f, 16f);
+            if (!Mathf.Approximately(clamped, _videoPlayer.PlaybackRate))
+            {
+                _videoPlayer.PlaybackRate = clamped;
+            }
+        }
+
+
+
 
         public void PlaySongDetail()
         {
             _songDetail.SetActive(true);
-            _detailAnim.SetTrigger(ShowHash);
+            _songDetailAnim.SetTrigger(ShowHash);
         }
 
-        public void LoadBg(string path)
+
+
+
+        public void LoadCover(string path)
         {
-            DestroyLoadedBackground();
-            Bg = TexLoader.LoadSprite(path);
+            DestroyLoadedCover();
+            _cover = TexLoader.LoadSprite(path);
         }
 
-        private void DestroyLoadedBackground()
+        private void DestroyLoadedCover()
         {
-            if (Bg != null)
+            if (_cover == null)
             {
-                if (Bg.texture != null)
-                    Destroy(Bg.texture);
-
-                Destroy(Bg);
-                Bg = null;
-            }
-        }
-
-        public void ShowBg()
-        {
-            if (Bg == null || !HasBg)
-            {
-                _jacketImage.texture = bgDummy.texture;
-                _spriteRender.sprite = defaultBg;
                 return;
             }
 
-            _jacketImage.texture = Bg.texture;
-            _spriteRender.sprite = Bg;
-            var scale = 1140f / Bg.texture.width;
-            gameObject.transform.localScale = new Vector3(scale, scale, scale);
+            if (_cover.texture != null)
+            {
+                Destroy(_cover.texture);
+            }
+
+            Destroy(_cover);
+            _cover = null;
         }
+
+        private void ShowCoverRenderer()
+        {
+            ++_videoLoadVersion;
+
+            coverRenderer.enabled = true;
+            videoRenderer.enabled = false;
+
+            coverRenderer.sprite = defaultBg;
+            coverRenderer.transform.localScale = _coverDefaultScale;
+            coverRenderer.rectTransform.sizeDelta = _coverDefaultSize;
+        }
+
+        private void ShowCover()
+        {
+            ShowCoverRenderer();
+            if (_cover == null || !HasCover)
+            {
+                _jacketImage.texture = bgDummy.texture;
+                return;
+            }
+
+            _jacketImage.texture = _cover.texture;
+            coverRenderer.sprite = _cover;
+            var texture = _cover.texture;
+            var scale = 1140f / texture.width;
+            coverRenderer.rectTransform.sizeDelta = new(texture.width, texture.height);
+            coverRenderer.transform.localScale = new(scale, scale, scale);
+        }
+
+
+
 
         public void LoadVideo(string path)
         {
-            // VideoPlayer requires a proper URL; "file://" + raw path breaks on
-            // spaces/unicode (e.g. "起死開戦 (Kishi Kaisen)/pv.mp4"). Build a
-            // percent-encoded file URL instead.
-            VideoUrl = new Uri(path).AbsoluteUri;
-            VideoPath = path;
-
-            // Untie the ffmpeg process from play: probe (spawns ffprobe, slow)
-            // and spawn the pipe on a background task while the chart loads,
-            // so the first play starts the video with no delay.
-            _preloadTask = PreloadVideoAsync(path);
+            _previewPosition = double.NaN;
+            var loadVersion = ++_videoLoadVersion;
+            LoadVideoAsync(path, loadVersion).Forget();
         }
-
-        async Task PreloadVideoAsync(string path)
+        private async UniTaskVoid LoadVideoAsync(string path, int loadVersion)
         {
-            var gen = ++_preloadGeneration;
             try
             {
-                var info = await Task.Run(() => BgVideoPipe.ProbeVideoInfo(path));
-                if (gen != _preloadGeneration)
-                    return; // superseded by a newer load/preload
-                _probedInfo = info;
-                var pipe = BgVideoPipe.Create(info.Width, info.Height, info.Fps);
-                if (pipe.TryStart(path, 0))
+                // Preload presents the first frame without advancing the playback clock.
+                await _videoPlayer.PreloadAsync(path).AsUniTask()
+                    .Timeout(TimeSpan.FromSeconds(VIDEO_LOAD_TIMEOUT_SECONDS), DelayType.Realtime);
+                if (loadVersion != _videoLoadVersion)
                 {
-                    _idlePipe?.Dispose();
-                    _idlePipe = pipe;
+                    return;
                 }
-                else
+
+                // 背景视频每轮都要按曲子时间定位，不可 seek 的素材在这里就当加载失败。
+                if (!_videoPlayer.IsSeekable)
                 {
-                    pipe.Dispose();
-                    Debug.LogError($"[BgManager] ffmpeg video preload failed to start: {path}");
+                    throw new NotSupportedException($"Background video is not seekable: {path}");
                 }
+
+                // The first frame exists now, so the video layer can take over from the cover.
+                ShowVideoRenderer();
             }
             catch (Exception e)
             {
-                Debug.LogWarning($"[BgManager] video preload failed: {e.Message}");
-            }
-        }
-
-        public Task ShowVideoAsync(bool resizeBg, double startAt = 0)
-        {
-            if (!HasVideo) return Task.CompletedTask;
-            _resizeBg = resizeBg;
-
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            // Unity's VideoPlayer has no H.264 decoder on Linux; decode with
-            // ffmpeg into a texture instead.
-            return ShowVideoPipeAsync(resizeBg, startAt);
-#else
-            ShowVideoPlayer(resizeBg);
-            return Task.CompletedTask;
-#endif
-        }
-
-        void ShowVideoPlayer(bool resizeBg)
-        {
-            if (!HasVideo) return;
-
-            _videoPlayer.url = VideoUrl;
-            StartCoroutine(WaitFumenStart());
-            IEnumerator WaitFumenStart()
-            {
-                _videoPlayer.Prepare();
-
-                //secret hack: if not so, the bg won't be set to defaultBg but full white
-                _spriteRender.sprite = _emptySprite;
-
-                while (_timeProvider.AudioTime <= 0) yield return new WaitForEndOfFrame();
-
-                // Don't hang forever if Prepare() fails (bad URL, unsupported codec).
-                var timeout = Time.realtimeSinceStartup + 15f;
-                while (!_videoPlayer.isPrepared)
+                // A newer load, a picture change, or destruction owns the background now.
+                if (loadVersion != _videoLoadVersion)
                 {
-                    if (Time.realtimeSinceStartup > timeout)
-                    {
-                        Debug.LogError($"[BgManager] Video prepare timed out: {_videoPlayer.url}");
-                        yield break;
-                    }
-                    yield return new WaitForEndOfFrame();
+                    return;
                 }
-                if (_videoPlayer.isPlaying) _videoPlayer.Stop();
 
-                _videoPlayer.Play();
-                _videoPlayer.time = _timeProvider.AudioTime;
-                _videoPaused = false;
-
-                var scale = _videoPlayer.height / (float)_videoPlayer.width;
-                if (resizeBg)
+                if (e is TimeoutException)
                 {
-                    gameObject.transform.localScale = new Vector3(FULLSCREEN_SCALE_X, FULLSCREEN_SCALE_X * scale);
-                    if (fullscreenBgMaterial != null)
-                        _spriteRender.material = fullscreenBgMaterial;
+                    Debug.LogError($"Background video preload timed out after {VIDEO_LOAD_TIMEOUT_SECONDS} s: {path}");
                 }
                 else
                 {
-                    var circleDiameter = circledBgMaterial.GetFloat(RadiusID) * 2f;
-                    var spriteSize = _spriteRender.sprite!.bounds.size;
-                    var longestSide = Mathf.Max(spriteSize.x, spriteSize.y * scale);
-                    var fitScale = circleDiameter / longestSide;
-                    gameObject.transform.localScale = new Vector3(fitScale, fitScale * scale, fitScale);
-                    _spriteRender.material = circledBgMaterial;
+                    Debug.LogException(e);
                 }
+
+                ShowCover();
             }
         }
 
-        public void ShowVideo() => ShowVideoPlayer(resizeBg);
+        // 我们无需接管video player的close/destroy
 
-        async Task ShowVideoPipeAsync(bool resizeBg, double startAt = 0)
+        /// <summary>Switches the display to the video layer and fits the current frame.</summary>
+        private void ShowVideoRenderer()
         {
-            if (DevLogs)
-                Debug.Log($"[dbg][video] ShowVideoPipeAsync enter startAt={startAt:F2}");
-            StopVideoPipe();
+            ApplyVideoFit();
+            coverRenderer.enabled = false;
+            videoRenderer.enabled = true;
+        }
 
-            // Invalidate any in-flight preload: it must not spawn a second
-            // decoder while this play takes/spawns the pipe (a leaked process
-            // also kept the export encoder's stdin write end open, blocking
-            // its EOF and hanging the finalize's waitpid).
-            _preloadGeneration++;
-
-            // AudioTime is reset by SetStartTime AFTER ShowVideo is called, so
-            // use the play's start time directly: seek there and pace the video
-            // from it, matching the song clock.
-            var startSec = Math.Max(0, startAt);
-
-            BgVideoPipe? pipe = null;
-            if (startSec <= 0.05 && _idlePipe != null)
+        /// <summary>Plays the loaded video in sync with the chart clock once the audio has started.</summary>
+        private void ShowVideo()
+        {
+            if (!HasVideo)
             {
-                // Playing from the top: the preloaded pipe is already decoded
-                // and parked at 0:00 — instant.
-                pipe = _idlePipe;
-                _idlePipe = null;
+                return;
+            }
+
+            var loadVersion = _videoLoadVersion;
+            ShowVideoAsync(loadVersion).Forget();
+        }
+
+        /// <summary>Waits for the chart clock and the prepared frame, then starts playback.</summary>
+        /// <param name="loadVersion">The load generation captured when the video was shown.</param>
+        private async UniTaskVoid ShowVideoAsync(int loadVersion)
+        {
+            try
+            {
+                // LoadVideo usually preloaded already; prepare again as a fallback for direct calls.
+                if (!_videoPlayer.IsPrepared)
+                {
+                    await _videoPlayer.PrepareAsync();
+                }
+
+                var token = this.GetCancellationTokenOnDestroy();
+                // AudioTime 在播放开始前是从共享内存读到的上一次播放的位置，不能拿它当本次起点去 seek；
+                // 必须等到本次播放真正开始（IsStart）并且已经进入曲子时间。
+                while (!_timeProvider.IsStart || _timeProvider.AudioTime <= 0)
+                {
+                    await UniTask.WaitForEndOfFrame(token);
+                }
+
+                // A failed load or a newer background owns the display now.
+                if (loadVersion != _videoLoadVersion || !_videoPlayer.IsPrepared)
+                {
+                    return;
+                }
+
+                ShowVideoRenderer();
+                await _videoPlayer.SeekAsync(_timeProvider.AudioTime);
+                _videoPlayer.Play();
+            }
+            catch (OperationCanceledException)
+            {
+                // The scene was left before the chart clock or the seek finished.
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                ShowCover();
+            }
+        }
+
+        private void ApplyVideoFit()
+        {
+            var width = _videoPlayer.Width;
+            var height = _videoPlayer.Height;
+            if (width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            var aspect = (float)height / width;
+            if (FullScreenBg)
+            {
+                videoRenderer.transform.localScale = new(FULLSCREEN_SCALE_X, FULLSCREEN_SCALE_X * aspect, FULLSCREEN_SCALE_X);
+                SetBackgroundMaterial(fullscreenBgMaterial);
+                return;
+            }
+
+            // The placeholder size comes from the Inspector, so it stays the single source.
+            var rect = videoRenderer.rectTransform.rect;
+            // lossyScale 含上一次写入的 localScale，直接相乘会让每次适配都再乘一遍缩放（越算越偏），这里把它除掉。
+            var localY = Mathf.Abs(videoRenderer.transform.localScale.y);
+            var parentScaleY = videoRenderer.transform.lossyScale.y / Mathf.Max(localY, 1e-6f);
+            var worldHeight = rect.height * parentScaleY;
+            var circleDiameter = circledBgMaterial.GetFloat(RadiusID) * 2f;
+            var fitScale = circleDiameter / (worldHeight * Mathf.Max(1f, aspect));
+            SetBackgroundMaterial(circledBgMaterial);
+
+            // localScale is written last so the measurement above reads the unscaled rect.
+            videoRenderer.transform.localScale = new Vector3(fitScale, fitScale * aspect, fitScale);
+        }
+
+
+
+        public void Show()
+        {
+            if (HasVideo)
+            {
+                ShowVideo();
             }
             else
             {
-                // Mid-song play: spawn a fresh pipe seeking to the start time.
-                // The probe is cached (or runs in a background task), so this
-                // only costs an ffmpeg spawn, not a main-thread stall.
-                _idlePipe?.Dispose();
-                _idlePipe = null;
-                var info = _probedInfo ??
-                    await Task.Run(() => BgVideoPipe.ProbeVideoInfo(VideoPath));
-                _probedInfo = info;
-                pipe = BgVideoPipe.Create(info.Width, info.Height, info.Fps);
-                if (!pipe.TryStart(VideoPath, startSec))
-                {
-                    pipe.Dispose();
-                    pipe = null;
-                }
+                ShowCover();
             }
-
-            if (pipe == null)
-            {
-                Debug.LogError($"[BgManager] ffmpeg video failed to start: {VideoPath}");
-                return;
-            }
-            videoPipe = pipe;
-            if (DevLogs)
-                Debug.Log($"[dbg][video] ShowVideoPipeAsync done, pipe={pipe != null}");
-
-            // The video is always limited to the playfield: the circled
-            // material clips it to the play circle. Best-fit scale: the whole
-            // video stays visible inside the playfield (no crop), with black
-            // bars on the short sides where the aspect doesn't fill.
-            var aspect = (float)videoPipe.Height / videoPipe.Width;
-            var s = Mathf.Min(1f, 1f / aspect);
-            gameObject.transform.localScale = new Vector3(s, s);
-            _spriteRender.material = circledBgMaterial;
         }
 
-        void StopVideoPipe()
+
+
+
+        /// <summary>Shows each new video frame on the video layer.</summary>
+        /// <param name="player">The player that presented the frame.</param>
+        /// <param name="texture">The new output texture, or null when the video closed.</param>
+        private void OnVideoTextureChanged(FFmpegVideoPlayer player, Texture? texture)
         {
-            if (videoPipe != null)
-            {
-                videoPipe.Dispose();
-                videoPipe = null;
-            }
-            _spriteRender.sprite = null;
+            videoRenderer.texture = texture!;
+            videoRenderer.enabled = texture != null && !coverRenderer.enabled;
         }
+        /// <summary>Restores the cover when playback fails after the first frame was shown.</summary>
+        /// <param name="player">The player that reported the error.</param>
+        /// <param name="error">The reported error message.</param>
+        private void OnVideoError(FFmpegVideoPlayer player, string error) => ShowCover();
 
-        public void PauseVideo()
+        /// <summary>Assigns one material to both background layers so they stay visually identical.</summary>
+        /// <param name="material">The material to show; its own instance is not cloned.</param>
+        private void SetBackgroundMaterial(Material material)
         {
-            if (!HasVideo) return;
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            // Stopping the read lets ffmpeg's pipe fill and block: the video
-            // freezes on its last frame without killing the process.
-            videoPipe?.Pause();
-            _videoPaused = true;
-            return;
-#else
-            _videoPlayer.Pause();
-            _videoPaused = true;
-#endif
+            coverRenderer.material = material;
+            videoRenderer.material = material;
         }
 
-        public void ContinueVideo()
+        public void ClearVideo()
         {
-            if (!HasVideo) return;
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            videoPipe?.Resume();
-            return;
-#else
-            _videoPlayer.Play();
-#endif
+            ++_videoLoadVersion;
+            HasVideo = false;
+            _videoPlayer.Close();
+            ShowCover();
         }
 
-        /// <summary>
-        /// Default view: chart background/video hidden, default background
-        /// restored, but the loaded Bg sprite is kept so ShowBg() can restore
-        /// it for a preview or playback without re-reading the file.
-        /// </summary>
+        public void PauseVideo() => _videoPlayer.Pause();
+
         public void ShowDefaultView()
         {
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            StopVideoPipe();
-#else
-            _videoPlayer.Stop();
-#endif
-            _videoPaused = false;
-            gameObject.transform.localScale = new Vector3(CIRCLED_SCALE_X, CIRCLED_SCALE_X, CIRCLED_SCALE_X);
-            _spriteRender.material = circledBgMaterial;
-            _spriteRender.sprite = defaultBg;
-            _smoothRDelta = 0f;
-
-            if (_songDetail != null)
-                _songDetail.SetActive(false);
+            ResetState();
+            coverRenderer.sprite = defaultBg;
+            _jacketImage.texture = bgDummy.texture;
         }
 
         public void ResetState()
         {
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            StopVideoPipe();
-            // Re-arm a parked pipe in the background so the next play is
-            // instant too (the stopped pipe is consumed, not reusable).
-            if (!string.IsNullOrWhiteSpace(VideoPath))
-                _preloadTask = PreloadVideoAsync(VideoPath);
-#else
-            _videoPlayer.Stop();
-            _videoPaused = false;
-#endif
-            // 销毁上一曲背景图(Texture2D/Sprite)，避免滞留到下次 LoadBG
-            DestroyLoadedBackground();
-            gameObject.transform.localScale = new Vector3(CIRCLED_SCALE_X, CIRCLED_SCALE_X, CIRCLED_SCALE_X);
-            _spriteRender.material = circledBgMaterial;
-            _spriteRender.sprite = defaultBg;
-            _smoothRDelta = 0f;
+            if (_videoPlayer.IsPlaying)
+                _videoPlayer.Pause();
+
+            ShowCover();
+            SetBackgroundMaterial(circledBgMaterial);
 
             if (_songDetail != null)
+            {
                 _songDetail.SetActive(false);
+            }
         }
 
         private void OnDestroy()
         {
-            StopVideoPipe();
-            if (_idlePipe != null)
-            {
-                _idlePipe.Dispose();
-                _idlePipe = null;
-            }
-            DestroyLoadedBackground();
-            if (_emptySprite != null)
-            {
-                var texture = _emptySprite.texture;
-                Destroy(_emptySprite);
-                if (texture != null)
-                    Destroy(texture);
-                _emptySprite = null;
-            }
+            ++_videoLoadVersion;
+            _videoPlayer.TextureChanged -= OnVideoTextureChanged;
+            _videoPlayer.ErrorReceived -= OnVideoError;
+            _jacketImage.texture = null;
+            DestroyLoadedCover();
         }
     }
 }

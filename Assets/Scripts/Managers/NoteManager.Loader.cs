@@ -10,6 +10,7 @@ using Cimai;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -83,7 +84,10 @@ namespace MajdataViewX.Managers
 
             foreach (var timing in chart.Timings)
             {
-                LoadTiming(timing);
+                LoadTiming(
+                    timing,
+                    chart.Notes.Slice((int)timing.NotesFirst, (int)timing.NotesCount),
+                    chart.SlideParts);
             }
 
             ConfigureRenderCapacity(chart);
@@ -204,72 +208,98 @@ namespace MajdataViewX.Managers
         }
 
 
+        /// <summary>
+        /// 单个 timing 的 note 数超过该值后，<see cref="LoadTiming"/> 的临时数组改用复用缓冲区：
+        /// Unity 主线程栈只有 1MB，两个 int[NotesCount] 直接 stackalloc 会在 ~15 万 note/timing 时
+        /// StackOverflow（.NET 捕获不了，player 里直接进程消失）。Load 是主线程同步串行的，复用字段安全。
+        /// </summary>
+        private const int LOAD_TIMING_STACKALLOC_LIMIT = 1024;
+
+        private int[] _startPositionsBuffer = Array.Empty<int>();
+        private int[] _loadedStarIndexBuffer = Array.Empty<int>();
+
+        private static int[] EnsureBuffer(ref int[] buffer, int capacity)
+        {
+            if (buffer.Length < capacity)
+                buffer = new int[capacity];
+            return buffer;
+        }
+
         /// <remarks>
         /// 本来isEach在isMine时应该被忽略，但实际上
         /// isEach对判定并无影响，主要取其skin的区别，
         /// 而且mine的tapline同样需要换为each line
         /// 因此全部丢进LoadSkin作特判
         /// </remarks>
-        private unsafe void LoadTiming(in SimaiTiming timing)
+        private unsafe void LoadTiming(in SimaiTiming timing, ReadOnlySpan<SimaiNote> notes, ReadOnlySpan<SlidePart> slideParts)
         {
-            int touchStartIdx = touches.Length;
-            int touchHoldStartIdx = touchHolds.Length;
+            var touchStartIdx = touches.Length;
+            var touchHoldStartIdx = touchHolds.Length;
 
-            var startPositions = stackalloc int[timing.Notes.Length];
+            // fumen 把极多 note 塞进同一个 timing 时这里是栈溢出点，超过阈值就走堆上的复用缓冲区
+            var noteCapacity = checked((int)timing.NotesCount);
+            var useStack = noteCapacity <= LOAD_TIMING_STACKALLOC_LIMIT;
+            Span<int> startPositions = useStack
+                ? stackalloc int[noteCapacity]
+                : EnsureBuffer(ref _startPositionsBuffer, noteCapacity);
+            Span<int> loadedStarIndex = useStack
+                ? stackalloc int[noteCapacity]
+                : EnsureBuffer(ref _loadedStarIndexBuffer, noteCapacity);
+
             var nonMineCount = 0;
 
-            var loadedStarIndex = stackalloc int[timing.Notes.Length];
             var loadedStarCount = 0;
             var loadedSlideCount = stackalloc int[8];
             var loadedSlideLength = stackalloc float[8];
             var loadedSlideTime = stackalloc double[8];
 
-            bool eachLineIgnoreSV = false;
+            var eachLineIgnoreSV = false;
 
-            ReadOnlySpan<byte> lastSlideContent = ReadOnlySpan<byte>.Empty;
-            var sameTapCount = 0;
-            var sameHoldCount = 0;
-            var sameTouchCount = 0;
-            var sameTouchHoldCount = 0;
-            var sameSlideCount = 0;
-            foreach (var note in timing.Notes)
+            var lastSlideParts = ReadOnlySpan<SlidePart>.Empty;
+            var lastSlideStart = SimaiNotePos.BTN0;
+            foreach (var note in notes)
             {
                 try
                 {
                     switch (note.Type)
                     {
                         case SimaiNoteType.TAP:
-                            LoadTap(timing, note, ref sameTapCount);
+                            LoadTap(timing, note);
                             if (!note.IsMine)
                             {
                                 eachLineIgnoreSV |= note.IsIgnoreSV;
-                                startPositions[nonMineCount++] = note.StartPos;
+                                startPositions[nonMineCount++] = note.StartPos.GetPosNum();
+                                if (note.IsStar)
+                                    loadedStarIndex[loadedStarCount++] = taps.Length - 1;
                             }
                             break;
                         case SimaiNoteType.HOLD:
-                            LoadHold(timing, note, ref sameHoldCount);
+                            LoadHold(timing, note);
                             if (!note.IsMine)
                             {
                                 eachLineIgnoreSV |= note.IsIgnoreSV;
-                                startPositions[nonMineCount++] = note.StartPos;
+                                startPositions[nonMineCount++] = note.StartPos.GetPosNum();
                             }
                             break;
                         case SimaiNoteType.TOUCH:
-                            LoadTouch(timing, note, ref sameTouchCount);
+                            LoadTouch(timing, note);
                             break;
                         case SimaiNoteType.TOUCHHOLD:
-                            LoadTouchHold(timing, note, ref sameTouchHoldCount);
+                            LoadTouchHold(timing, note);
                             break;
                         case SimaiNoteType.SLIDE:
-                            lastSlideContent = LoadSlideChain(
+                            var parts = slideParts.Slice((int)note.SlidePartsFirst, (int)note.SlidePartsCount);
+                            LoadSlideChain(
                                 timing,
                                 note,
-                                lastSlideContent,
-                                ref sameTapCount,
-                                ref sameSlideCount,
-                                ref loadedSlideLength[note.StartPos - 1],
-                                ref loadedSlideTime[note.StartPos - 1]);
-                            loadedSlideCount[note.StartPos - 1]++;
+                                parts,
+                                lastSlideParts,
+                                lastSlideStart,
+                                ref loadedSlideLength[note.StartPos.GetPosNum() - 1],
+                                ref loadedSlideTime[note.StartPos.GetPosNum() - 1]);
+                            lastSlideParts = parts;
+                            lastSlideStart = note.StartPos;
+                            loadedSlideCount[note.StartPos.GetPosNum() - 1]++;
                             break;
                     }
                 }
@@ -300,26 +330,25 @@ namespace MajdataViewX.Managers
                 var cnt = loadedSlideCount[pos];
                 var length = loadedSlideLength[pos];
                 var time = loadedSlideTime[pos];
-                if (time > 0)
+                if (time <= 0) continue;
+
+                // RotateSpeed = 1 时是每秒转 180 度
+                // 官机算法是 转速 = 同头星星总长 / (总时间 * 15 * pi)
+                // 长度单位像素，时间单位ms，转速单位度/帧，转速最大是 18
+                // 这里 SlideLength 是 100ppu，SlideTime 是秒
+                if (cnt >= 2)
                 {
-                    // RotateSpeed = 1 时是每秒转 180 度
-                    // 官机算法是 转速 = 同头星星总长 / (总时间 * 15 * pi)
-                    // 长度单位像素，时间单位ms，转速单位度/帧，转速最大是 18
-                    // 这里 SlideLength 是 100ppu，SlideTime 是秒
-                    if (cnt >= 2)
-                    {
-                        starTap.IsDouble = true;
-                        // 解决贴图的方式有点丑陋。。。它工作
-                        starTap.Init();
-                    }
-                    starTap.RotateSpeed = math.min(6f, length / ((float)time * 2 * math.PI));
+                    starTap.IsDouble = true;
+                    // 解决贴图的方式有点丑陋。。。它工作
+                    starTap.Init();
                 }
+                starTap.RotateSpeed = math.min(6f, length / ((float)time * 2 * math.PI));
             }
 
 
             // touch group
-            int touchCount = touches.Length - touchStartIdx;
-            int thCount = touchHolds.Length - touchHoldStartIdx;
+            var touchCount = touches.Length - touchStartIdx;
+            var thCount = touchHolds.Length - touchHoldStartIdx;
             // touch 头判与 touchhold 头判分开算 group；touchhold 按下 group 另算
             if (touchCount > 0)
             {
@@ -412,9 +441,6 @@ namespace MajdataViewX.Managers
                     }
                 }
 
-                // 3. ≥5 个 sensor 才算一个判定 group（多数通过阈值）
-                if (component.Count < 5) continue;
-
                 int groupId = totalCountsOut.Length;
                 // total 含同 sensor 重复的 note（每个实际 note 都计入判定计数）
                 int total = 0;
@@ -456,9 +482,6 @@ namespace MajdataViewX.Managers
             return new TouchGroupBuild { MemberGroupIds = memberGroupIds, CoverageId = coverageId };
         }
 
-        /// <summary>
-        /// 头判 group：仅 touch 之间多数通过。写 touch 的 groupId。
-        /// </summary>
         private void ProcessTouchGroups(int startIdx, int count)
         {
             if (count == 0) return;
@@ -482,11 +505,6 @@ namespace MajdataViewX.Managers
                 touches[startIdx + idx[k]] = t;
             }
         }
-
-        /// <summary>
-        /// touchhold 的头判 group 与按下 group 分开算（均仅 touchhold 之间，互不影响，也不与 touch 头判合并）：
-        /// 头判 group 走 touchGroup 累计计数(多数通过带飞头判)，按下 group 走 touchHoldGroup 每帧重置计数(hold 期间多数按下)。
-        /// </summary>
         private void ProcessTouchHoldGroups(int startIdx, int count)
         {
             if (count == 0) return;
@@ -603,8 +621,7 @@ namespace MajdataViewX.Managers
 
         private void LoadTap(
             in SimaiTiming timing,
-            in SimaiNote note,
-            ref int sameTapCount)
+            in SimaiNote note)
         {
             var key = (SensorType)(note.StartPos - 1);
             var tap = new TapData
@@ -627,11 +644,10 @@ namespace MajdataViewX.Managers
 
                 IsEnd = true
             };
-            if (note.CanBeFolded) sameTapCount++;
-            if (sameTapCount > 3)
-            {
-                taps.ElementRef(taps.Length - 3).IsFolded = true;
-            }
+            // 重复 note 靠在一起，CanBeFolded 说明它与前一个同组：折掉上一个，只留最后一个不折叠
+            // （渲染时用回看得到的折叠层数还原 alpha）
+            if (note.CanBeFolded && taps.Length > 0)
+                taps.ElementRef(taps.Length - 1).IsFolded = true;
             tap.Init();
             tap.FakeTime = BakeFakeTime(tap.Time);
             _minTapHSpeed = Math.Min(_minTapHSpeed, timing.HSpeed);
@@ -661,8 +677,7 @@ namespace MajdataViewX.Managers
 
         private void LoadHold(
             in SimaiTiming timing,
-            in SimaiNote note,
-            ref int sameHoldCount)
+            in SimaiNote note)
         {
             var key = (SensorType)(note.StartPos - 1);
             var hold = new HoldData
@@ -682,11 +697,9 @@ namespace MajdataViewX.Managers
 
                 isEnd = true
             };
-            if (note.CanBeFolded) sameHoldCount++;
-            if (sameHoldCount > 3)
-            {
-                holds.ElementRef(holds.Length - 3).isFolded = true;
-            }
+            // 重复 note 靠在一起，CanBeFolded 说明它与前一个同组：折掉上一个，只留最后一个不折叠
+            if (note.CanBeFolded && holds.Length > 0)
+                holds.ElementRef(holds.Length - 1).isFolded = true;
             hold.Init();
             hold.fakeTime = BakeFakeTime(hold.time);
             hold.fakeEndTime = BakeFakeTime(hold.time + hold.LastFor);
@@ -717,10 +730,9 @@ namespace MajdataViewX.Managers
 
         private void LoadTouch(
             in SimaiTiming timing,
-            in SimaiNote note,
-            ref int sameTouchCount)
+            in SimaiNote note)
         {
-            var sensor = GetSensor((char)note.TouchArea, note.StartPos);
+            var sensor = note.StartPos.GetSensor();
             var touch = new TouchData
             {
                 time = (float)timing.Time,
@@ -737,11 +749,9 @@ namespace MajdataViewX.Managers
 
                 isEnd = true
             };
-            if (note.CanBeFolded) sameTouchCount++;
-            if (sameTouchCount > 3)
-            {
-                touches.ElementRef(touches.Length - 3).isFolded = true;
-            }
+            // 重复 note 靠在一起，CanBeFolded 说明它与前一个同组：折掉上一个，只留最后一个不折叠
+            if (note.CanBeFolded && touches.Length > 0)
+                touches.ElementRef(touches.Length - 1).isFolded = true;
             touch.Init();
             touch.fakeTime = BakeFakeTime(touch.time);
             _minTouchHSpeed = Math.Min(_minTouchHSpeed, timing.HSpeed);
@@ -766,10 +776,9 @@ namespace MajdataViewX.Managers
 
         private void LoadTouchHold(
             in SimaiTiming timing,
-            in SimaiNote note,
-            ref int sameTouchHoldCount)
+            in SimaiNote note)
         {
-            var sensor = GetSensor((char)note.TouchArea, note.StartPos);
+            var sensor = note.StartPos.GetSensor();
             var th = new TouchHoldData
             {
                 time = (float)timing.Time,
@@ -787,11 +796,9 @@ namespace MajdataViewX.Managers
 
                 isEnd = true
             };
-            if (note.CanBeFolded) sameTouchHoldCount++;
-            if (sameTouchHoldCount > 3)
-            {
-                touchHolds.ElementRef(touchHolds.Length - 3).isFolded = true;
-            }
+            // 重复 note 靠在一起，CanBeFolded 说明它与前一个同组：折掉上一个，只留最后一个不折叠
+            if (note.CanBeFolded && touchHolds.Length > 0)
+                touchHolds.ElementRef(touchHolds.Length - 1).isFolded = true;
             th.Init();
             th.fakeTime = BakeFakeTime(th.time);
             th.fakeEndTime = BakeFakeTime(th.time + th.LastFor);
@@ -809,21 +816,22 @@ namespace MajdataViewX.Managers
                 });
         }
 
-        private ReadOnlySpan<byte> LoadSlideChain(
+        private void LoadSlideChain(
             in SimaiTiming timing,
             in SimaiNote note,
-            ReadOnlySpan<byte> lastContent,
-            ref int sameTapCount,
-            ref int sameSlideCount,
+            ReadOnlySpan<SlidePart> parts,
+            ReadOnlySpan<SlidePart> lastParts,
+            SimaiNotePos lastStart,
             ref float loadedSlideLength,
             ref double loadedSlideTime)
         {
-            var noteContent = note.SlideContent;
+            var startPos = note.StartPos.GetPosNum();
+            var endPos = parts[^1].End.GetPosNum();
 
             SlideMetadata metadata;
-            if (noteContent.Contains((byte)'w'))
+            if (parts.Length == 1 && parts[0].Type == SlideType.FAN)
             {
-                metadata = SlideTableNeo.GetWifiSlide(Encoding.UTF8.GetString(noteContent[0..3]));
+                metadata = SlideTableNeo.GetWifiSlide(startPos);
 
                 var judgeQueueCount = metadata.JudgeAreaQueue.Length;
                 loadedSlideAreaArrays.Add(metadata.JudgeAreaQueue);
@@ -838,8 +846,8 @@ namespace MajdataViewX.Managers
                 {
                     tapTime = (float)timing.Time,
                     shootTime = (float)(timing.Time + note.SlideShootDelay),
-                    startPos = noteContent[0] - '0',
-                    endPos = noteContent[2] - '0',
+                    startPos = startPos,
+                    endPos = endPos,
                     LastFor = (float)note.Duration,
                     hspeed = timing.HSpeed,
 
@@ -867,39 +875,63 @@ namespace MajdataViewX.Managers
 
                     isEnd = true
                 };
-                ApplySlideFolding(ref slide, noteContent, lastContent, ref sameSlideCount);
+                var duplicatedSlide = ApplySlideFolding(ref slide, note.StartPos, parts, lastStart, lastParts);
                 slide.Init();
                 slides.Add(slide);
 
                 if (!note.IsMine &&
                     NoteHelper.Settings.AutoPlayMode is AutoPlayMode.DJAutoButton or AutoPlayMode.DJAutoSensor &&
-                    sameSlideCount == 1) // slide跟别人一样就不用鸟
-                    unsafe
-                    {
-                        // wifi 双手：发射两个 play(side -1/+1)，FindNext 按偏移后中点就近分配，无强制左绑左右绑右
-                        plays.Add(new DJAutoPlayData(
-                            slides.Length - 1,
-                            DJAUTO_WIFI_RADIUS,
-                            slide.shootTime,
-                            slide.shootTime + slide.LastFor,
-                            isWifi: true,
-                            wifiSide: -1));
-                        plays.Add(new DJAutoPlayData(
-                            slides.Length - 1,
-                            DJAUTO_WIFI_RADIUS,
-                            slide.shootTime,
-                            slide.shootTime + slide.LastFor,
-                            isWifi: true,
-                            wifiSide: +1));
-                    }
+                    !duplicatedSlide) // slide跟别人一样就不用鸟
+                {
+                    // wifi 双手：发射两个 play(side -1/+1)，FindNext 按偏移后中点就近分配，无强制左绑左右绑右
+                    plays.Add(new DJAutoPlayData(
+                        slides.Length - 1,
+                        DJAUTO_WIFI_RADIUS,
+                        slide.shootTime,
+                        slide.shootTime + slide.LastFor,
+                        isWifi: true,
+                        wifiSide: -1));
+                    plays.Add(new DJAutoPlayData(
+                        slides.Length - 1,
+                        DJAUTO_WIFI_RADIUS,
+                        slide.shootTime,
+                        slide.shootTime + slide.LastFor,
+                        isWifi: true,
+                        wifiSide: +1));
+                }
 
                 areaPoolIndex += judgeQueueCount + judgeQueueLCount + judgeQueueRCount;
                 posePoolIndex += slideArrowsCount;
             }
             else
             {
-                var slideMetaDatas = GetSlidesFromRawContent(noteContent, out var startPos, out var endPos);
-                metadata = slideMetaDatas.Count == 1 ? slideMetaDatas[0] : SlideTableNeo.MakeConnSlide(slideMetaDatas);
+                if (parts.Length == 1)
+                {
+                    metadata = parts[0].Type == SlideType.K_CMD
+                        ? SlideTableNeo.MakeCustomSlide(startPos, parts)
+                        : SlideTableNeo.GetStandardSlide(startPos, parts[0]);
+                }
+                else
+                {
+                    var from = startPos;
+                    var slideMetadatas = new List<SlideMetadata>(parts.Length);
+                    for (var i = 0; i < parts.Length; i++)
+                    {
+                        if (parts[i].Type is >= SlideType.A_CMD and <= SlideType.K_CMD)
+                        {
+                            var first = i;
+                            while (i < parts.Length && parts[i].Type != SlideType.K_CMD) i++;
+                            if (i == parts.Length) throw new ArgumentException("Unterminated slide-code");
+                            slideMetadatas.Add(SlideTableNeo.MakeCustomSlide(from, parts.Slice(first, i - first + 1)));
+                        }
+                        else
+                        {
+                            slideMetadatas.Add(SlideTableNeo.GetStandardSlide(from, parts[i]));
+                        }
+                        from = parts[i].End.GetPosNum();
+                    }
+                    metadata = slideMetadatas.Count == 1 ? slideMetadatas[0] : SlideTableNeo.MakeConnSlide(slideMetadatas);
+                }
 
                 var unskippable1 = -1;
                 var unskippable2 = -1;
@@ -959,22 +991,22 @@ namespace MajdataViewX.Managers
 
                     isEnd = true
                 };
-                ApplySlideFolding(ref slide, noteContent, lastContent, ref sameSlideCount);
+                var duplicatedSlide = ApplySlideFolding(ref slide, note.StartPos, parts, lastStart, lastParts);
                 slide.Init();
                 slides.Add(slide);
 
                 if (!note.IsMine &&
                     NoteHelper.Settings.AutoPlayMode is AutoPlayMode.DJAutoButton or AutoPlayMode.DJAutoSensor &&
-                    sameSlideCount == 1) // slide跟别人一样就不用鸟
-                    unsafe
-                    {
-                        plays.Add(new DJAutoPlayData(
-                            slides.Length - 1,
-                            DJAUTO_HAND_RADIUS,
-                            slide.shootTime,
-                            slide.shootTime + slide.LastFor,
-                            false));
-                    }
+                    !duplicatedSlide) // slide跟别人一样就不用鸟
+                {
+                    plays.Add(new DJAutoPlayData(
+                        slides.Length - 1,
+                        DJAUTO_HAND_RADIUS,
+                        slide.shootTime,
+                        slide.shootTime + slide.LastFor,
+                        false));
+                }
+
 
                 areaPoolIndex += judgeQueueCount;
                 posePoolIndex += slideArrowsCount;
@@ -982,28 +1014,39 @@ namespace MajdataViewX.Managers
 
             loadedSlideLength += metadata.SlideLength;
             loadedSlideTime += note.Duration;
-            _minTapHSpeed = Math.Min(_minTapHSpeed, timing.HSpeed);
 
-            return noteContent;
         }
-
-        private void ApplySlideFolding(
+        /// <returns>与上一个 slide 重复（会被折叠掉）时为 true</returns>
+        private bool ApplySlideFolding(
             ref SlideData slide,
-            ReadOnlySpan<byte> noteContent,
-            ReadOnlySpan<byte> lastContent,
-            ref int sameSlideCount)
+            SimaiNotePos start,
+            ReadOnlySpan<SlidePart> parts,
+            SimaiNotePos lastStart,
+            ReadOnlySpan<SlidePart> lastParts)
         {
             var matchesPrevious =
-                lastContent.SequenceEqual(noteContent) &&
+                start == lastStart &&
+                SlidePartsEqual(lastParts, parts) &&
                 slides.Length > 0 &&
                 slides[^1].IsFoldablePropOnly(slide);
 
-            sameSlideCount = matchesPrevious ? sameSlideCount + 1 : 1;
-            if (sameSlideCount > 3)
-            {
-                slides.ElementRef(slides.Length - 3).isFolded = true;
-            }
+            // 同组只保留最后一个不折叠，渲染时用回看得到的折叠层数还原 alpha
+            if (matchesPrevious)
+                slides.ElementRef(slides.Length - 1).isFolded = true;
+
+            return matchesPrevious;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool SlidePartsEqual(ReadOnlySpan<SlidePart> left, ReadOnlySpan<SlidePart> right)
+        {
+            if (left.Length != right.Length) return false;
+            for (var i = 0; i < left.Length; i++)
+                if (left[i].Type != right[i].Type || left[i].End != right[i].End)
+                    return false;
+            return true;
+        }
+
+
 
         private void OnNoteLoadFailed(SimaiNote note, Exception e)
         {
@@ -1041,18 +1084,8 @@ namespace MajdataViewX.Managers
         {
             //重置一下sensor/button index
             MajBurst.InputData.ResetState();
-            // This path un-ends notes (seek/mid-song start), which invalidates
-            // the alive-begin cursors; speed minimums are load-time facts and stay.
-            _tapBegin = 0;
-            _holdBegin = 0;
-            _slideBegin = 0;
-            _touchBegin = 0;
-            _touchHoldBegin = 0;
-            _eachBegin = 0;
-            // This path un-ends notes (seek/mid-song start), which invalidates
-            // the sim's ended-prefix cursors; Reset also re-anchors sim time.
-            _djAutoSim.Reset();
-            for (int i = 0; i < taps.Length; i++)
+            for (var i = 0; i < taps.Length; i++)
+
             {
                 ref var tap = ref taps.ElementRef(i);
                 if (tap.Time < ignore)
@@ -1062,7 +1095,7 @@ namespace MajdataViewX.Managers
                 }
                 else tap.Reset();
             }
-            for (int i = 0; i < holds.Length; i++)
+            for (var i = 0; i < holds.Length; i++)
             {
                 ref var hold = ref holds.ElementRef(i);
                 if (hold.time < ignore)
@@ -1072,13 +1105,13 @@ namespace MajdataViewX.Managers
                 }
                 else hold.Reset();
             }
-            for (int i = 0; i < slides.Length; i++)
+            for (var i = 0; i < slides.Length; i++)
             {
                 ref var slide = ref slides.ElementRef(i);
-                if (slide.shootTime + slide.LastFor < ignore) slide.isEnd = true;
+                if (slide.shootTime < ignore) slide.isEnd = true;
                 else slide.Reset();
             }
-            for (int i = 0; i < touches.Length; i++)
+            for (var i = 0; i < touches.Length; i++)
             {
                 ref var touch = ref touches.ElementRef(i);
                 if (touch.time < ignore)
@@ -1088,7 +1121,7 @@ namespace MajdataViewX.Managers
                 }
                 else touch.Reset();
             }
-            for (int i = 0; i < touchHolds.Length; i++)
+            for (var i = 0; i < touchHolds.Length; i++)
             {
                 ref var th = ref touchHolds.ElementRef(i);
                 if (th.time < ignore)
@@ -1109,133 +1142,5 @@ namespace MajdataViewX.Managers
             }
         }
 
-
-
-
-
-        // ============== Slide shape detection ==============
-        // TODO: 略显丑陋
-        private static IList<SlideMetadata> GetSlidesFromRawContent(ReadOnlySpan<byte> rawContent,
-            out int startPos, out int endPos)
-        {
-            startPos = endPos = rawContent[0] - '0';
-            var slideMetadatas = new List<SlideMetadata>(rawContent.Length / 2);
-
-            int lastKey = -1;
-            ReadOnlySpan<byte> lastShape = ReadOnlySpan<byte>.Empty;
-            bool isSlideCode = false;
-            for (var i = 0; i < rawContent.Length; i++)
-            {
-                var c = rawContent[i];
-
-                if (c is (byte)'[')
-                {
-                    var endIdx = rawContent[i..].IndexOf((byte)']');
-                    if (endIdx == -1) return slideMetadatas;
-
-                    i += endIdx;
-                    continue;
-                }
-
-                if (c is >= (byte)'0' and <= (byte)'9')
-                {
-                    if (isSlideCode)
-                    {
-                        var curKey = c - '0';
-                        if (lastKey != -1 && lastShape != ReadOnlySpan<byte>.Empty)
-                        {
-                            var shape = $"{lastKey}{Encoding.UTF8.GetString(lastShape)}{curKey}";
-                            slideMetadatas.Add(SlideTableNeo.MakeCustomSlide(shape));
-                            lastShape = ReadOnlySpan<byte>.Empty;
-                        }
-                        lastKey = curKey;
-                        endPos = curKey;
-                        isSlideCode = false;
-                    }
-                    else if (lastShape.Length == 1 && lastShape[0] == 'V')
-                    {
-                        if (i + 1 >= rawContent.Length)
-                            return slideMetadatas;
-                        var VKey = c - '0';
-                        var curKey = rawContent[i + 1] - '0';
-                        i++;
-                        if (lastKey != -1 && lastShape != ReadOnlySpan<byte>.Empty)
-                        {
-                            var shape = $"{lastKey}{Encoding.UTF8.GetString(lastShape)}{VKey}{curKey}";
-                            slideMetadatas.Add(SlideTableNeo.GetStandardSlide(shape));
-                            lastShape = ReadOnlySpan<byte>.Empty;
-                        }
-                        lastKey = curKey;
-                        endPos = curKey;
-                    }
-                    else
-                    {
-                        var curKey = c - '0';
-                        if (lastKey != -1 && !lastShape.IsEmpty)
-                        {
-                            if (lastShape.Length == 1 && lastShape[0] == '^')
-                                lastShape = new(new byte[] { TranslateAutoSlide(lastKey, curKey) });
-                            var shape = $"{lastKey}{Encoding.UTF8.GetString(lastShape)}{curKey}";
-                            slideMetadatas.Add(SlideTableNeo.GetStandardSlide(shape));
-                            lastShape = ReadOnlySpan<byte>.Empty;
-                        }
-                        lastKey = curKey;
-                    }
-                }
-                else if (c is (byte)'>' or (byte)'<' or (byte)'^' or (byte)'v' or (byte)'-' or (byte)'V' or (byte)'s' or (byte)'z')
-                {
-                    lastShape = rawContent[i..(i + 1)];
-                }
-                else if (c is (byte)'p' or (byte)'q')
-                {
-                    if (i + 1 < rawContent.Length && rawContent[i + 1] == c)
-                    {
-                        lastShape = rawContent[i..(i + 2)];
-                        i++;
-                    }
-                    else
-                    {
-                        lastShape = rawContent[i..(i + 1)];
-                    }
-                }
-                else if (SlideCodeParser.CommandChars.Contains((char)c))
-                {
-                    var endIdx = rawContent[i..].IndexOf((byte)'K');
-                    if (endIdx == -1)
-                        return slideMetadatas;
-
-                    endIdx += i;
-                    lastShape = rawContent[i..(endIdx + 1)];
-                    isSlideCode = true;
-                    i = endIdx;
-                }
-            }
-
-            return slideMetadatas;
-
-
-            static byte TranslateAutoSlide(int from, int to)
-            {
-                int cw = (to - from + 8) % 8;   // 顺时针距离
-                int ccw = (from - to + 8) % 8;  // 逆时针距离
-
-                if (from is 1 or 2 or 7 or 8)
-                {
-                    if (cw < ccw)
-                        return (byte)'>';
-                    else if (ccw < cw)
-                        return (byte)'<';
-                }
-                else if (from is 3 or 4 or 5 or 6)
-                {
-                    if (cw < ccw)
-                        return (byte)'<';
-                    else if (ccw < cw)
-                        return (byte)'>';
-                }
-
-                throw new Exception("CNM");
-            }
-        }
     }
 }

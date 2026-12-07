@@ -3,6 +3,7 @@ using MajdataViewX.Types.Notes;
 using Cimai;
 using System;
 using System.Collections.Generic;
+using MajdataViewX.Utils;
 using Unity.Collections;
 using UnityEngine;
 
@@ -128,17 +129,17 @@ namespace MajdataViewX.Managers
         readonly Dictionary<JudgeGrade, int> judgedBreakCount = new();
         readonly Dictionary<JudgeGrade, int> totalJudgedCount = new();
 
-        readonly List<(double Timing, int Numerator, int Denominator)> meterList = new();
-        readonly List<(double Timing, float Bpm)> bpmList = new();
+        List<Signature> meterList = new();
+        List<(double Timing, float Bpm)> bpmList = new();
 
         private NativeList<ReportResultEntry> reportRequests = new(65536, Allocator.Persistent);
         public NativeList<ReportResultEntry>.ParallelWriter ReportRequestsWriter => reportRequests.AsParallelWriter();
 
-        public void CountNoteSum(SimaiChart chart)
+        public void CountNoteSum(SimaiChart data)
         {
-            foreach (var timing in chart.Timings)
+            foreach (var timing in data.Timings)
             {
-                foreach (var note in timing.Notes)
+                foreach (var note in data.Notes.Slice((int)timing.NotesFirst, (int)timing.NotesCount))
                 {
                     if (!note.IsBreak)
                     {
@@ -166,18 +167,22 @@ namespace MajdataViewX.Managers
                 }
             }
             NoteSum = TapSum + HoldSum + TouchSum + BreakSum + SlideSum;
-            TotalNoteBaseScore = (TapSum + TouchSum) * 500 + HoldSum * 1000 + SlideSum * 1500 + BreakSum * 2500;
-            TotalNoteExtraScore = BreakSum * 100;
-            totalDXScore = NoteSum * 3;
+            // 长谱面 note 数以万计时 (TapSum + TouchSum) * 500 会先按 int 溢出，这里强制按 long 算
+            TotalNoteBaseScore = (TapSum + TouchSum) * 500L + HoldSum * 1000L + SlideSum * 1500L + BreakSum * 2500L;
+            TotalNoteExtraScore = BreakSum * 100L;
+            totalDXScore = NoteSum * 3L;
         }
 
-        public void CountIgnoreNoteCountAsync(SimaiChart chart, double ignore)
+        public void CountIgnoreNoteCountAsync(SimaiChart data, double ignore)
         {
-            foreach (var timing in chart.Timings)
+            foreach (var timing in data.Timings)
             {
                 if (timing.Time >= ignore) continue;
-                foreach (var note in timing.Notes)
+                foreach (var note in data.Notes.Slice((int)timing.NotesFirst, (int)timing.NotesCount))
                 {
+                    if (note.Type is SimaiNoteType.SLIDE && 
+                        timing.Time + note.SlideShootDelay >= ignore)
+                        continue;
                     if (!note.IsBreak)
                     {
                         switch (note.Type)
