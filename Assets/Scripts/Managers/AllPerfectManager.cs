@@ -2,6 +2,7 @@
 
 using Cysharp.Threading.Tasks;
 using MajdataViewX.Types.Enums;
+using MajdataViewX.Types.Protocol;
 using UnityEngine;
 
 using static MajdataViewX.Base.MajCtx;

@@ -25,8 +25,7 @@ namespace MajdataViewX.Managers
             _dataLoader = this;
         }
 
-        public async UniTask Load(
-            SimaiChart chart,
+        public void UpdateMetadata(
             string title,
             string artist,
             string level,
@@ -39,6 +38,17 @@ namespace MajdataViewX.Managers
             cardImage.color = diffColors[diff];
             levelText.text = level;
             designText.text = designer;
+        }
+
+        public async UniTask Load(
+            SimaiChart chart,
+            string title,
+            string artist,
+            string level,
+            string designer,
+            int diff)
+        {
+            UpdateMetadata(title, artist, level, designer, diff);
 
             _timeProvider.LoadSV(chart.Timings);
             _noteManager.Load(chart);

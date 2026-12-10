@@ -27,6 +27,10 @@ namespace MajdataViewX.Notes.NoteDatas
 
         public bool isFolded;
 
+        // SV-mapped head/end times, baked once at load (see RebakeFakeTimes).
+        public float fakeTime;
+        public float fakeEndTime;
+
         public bool isEnd;
         public float2 pos;
         public float ang;

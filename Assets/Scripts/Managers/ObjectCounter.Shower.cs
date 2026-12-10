@@ -4,6 +4,10 @@ using MajdataViewX.Types;
 using MajdataViewX.Types.Enums;
 using Cimai;
 using System;
+using System.Collections.Generic;
+
+using MajdataViewX.Utils;
+
 using TMPro;
 using UnityEngine;
 using static MajdataViewX.Base.MajCtx;
@@ -18,6 +22,17 @@ namespace MajdataViewX.Managers
             ZString.PrepareUtf16<long>("{0}");
 
         private Utf16ValueStringBuilder outputBuilder = ZString.CreateStringBuilder();
+
+        private sealed class OutputTextCache
+        {
+            public char[] Chars = Array.Empty<char>();
+            public int Count;
+        }
+
+        private readonly Dictionary<TMP_Text, OutputTextCache> outputTextCaches = new();
+
+        private double _lastShownTime;
+        private bool _timeTextInitialized;
 
         [SerializeField]
         Color AchievementDudColor;
@@ -177,29 +192,15 @@ namespace MajdataViewX.Managers
             }
         }
 
-        public void ReportMeterBpm(SimaiChart chart)
+        public void ReportMeterBpm(ReadOnlySpan<char> fumen, ReadOnlySpan<SimaiTiming> timings)
         {
-            meterList.Clear();
+            meterList = FumenHelper.ParseSignature(fumen);
+
             bpmList.Clear();
-
-            foreach (var timing in chart.Timings)
+            foreach (var timing in timings)
             {
-                var lastNum = 0;
-                var lastDen = 0;
-                if (meterList.Count > 0)
-                {
-                    var lastMeter = meterList[^1];
-                    lastNum = lastMeter.Numerator;
-                    lastDen = lastMeter.Denominator;
-                }
-
-                if (timing.SignNum != lastNum || timing.SignDen != lastDen)
-                    meterList.Add((
-                        timing.Time,
-                        timing.SignNum,
-                        timing.SignDen));
-
                 var lastBpm = bpmList.Count > 0 ? bpmList[^1].Bpm : 0;
+                // ReSharper disable once CompareOfFloatsByEqualityOperator
                 if (timing.Bpm != lastBpm)
                     bpmList.Add((timing.Time, timing.Bpm));
             }
@@ -460,7 +461,7 @@ namespace MajdataViewX.Managers
                 for (var i = meterList.Count - 1; i >= 0; i--)
                 {
                     var meter = meterList[i];
-                    if (meter.Timing > time) continue;
+                    if (meter.Time > time) continue;
 
                     outputBuilder.Clear();
                     outputBuilder.Append(meter.Numerator);
@@ -484,6 +485,13 @@ namespace MajdataViewX.Managers
         private void OutputTime()
         {
             var ctime = _timeProvider.AudioTime;
+            // The millisecond readout changes every frame and regenerates a
+            // TMP mesh each time; throttle to ~20 Hz. Visual change: the last
+            // digits step in 50 ms increments instead of every frame.
+            if (Math.Abs(ctime - _lastShownTime) < 0.05 && _timeTextInitialized)
+                return;
+            _lastShownTime = ctime;
+            _timeTextInitialized = true;
             var timeNowInt = (int)ctime;
             var minute = timeNowInt / 60;
             var second = timeNowInt - 60 * minute;
@@ -520,6 +528,25 @@ namespace MajdataViewX.Managers
         private void SetOutputText(TMP_Text text)
         {
             var chars = outputBuilder.AsArraySegment();
+            if (!outputTextCaches.TryGetValue(text, out var cache))
+            {
+                cache = new OutputTextCache();
+                outputTextCaches.Add(text, cache);
+            }
+
+            // TMP dirties layout and regenerates the text mesh on every
+            // SetCharArray, even for identical content. Most counters only
+            // change on judge events, so skip the call when nothing changed.
+            if (cache.Count == chars.Count &&
+                cache.Chars.AsSpan(0, cache.Count).SequenceEqual(
+                    chars.Array.AsSpan(chars.Offset, chars.Count)))
+                return;
+
+            if (cache.Chars.Length < chars.Count)
+                cache.Chars = new char[Math.Max(chars.Count, cache.Chars.Length * 2)];
+            Array.Copy(chars.Array, chars.Offset, cache.Chars, 0, chars.Count);
+            cache.Count = chars.Count;
+
             text.SetCharArray(chars.Array, chars.Offset, chars.Count);
         }
     }

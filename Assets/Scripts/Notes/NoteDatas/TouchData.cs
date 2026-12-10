@@ -26,6 +26,9 @@ namespace MajdataViewX.Notes.NoteDatas
         public bool isFolded;
         public bool isSlideGuide;
 
+        // SV-mapped time, baked once at load (see RebakeFakeTimes).
+        public float fakeTime;
+
         public bool isAppeared;
         public bool isEnd;
         public float2 centerPos;

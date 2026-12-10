@@ -52,15 +52,42 @@ namespace MajdataViewX.Managers
             public NativeList<ReportResultEntry>.ParallelWriter ReportResults;
         }
 
+        // Future-side scan bound: a note starting later than this can never be
+        // live yet (all autoplay/judge start offsets are <= ~2 frames early).
+        // Only the FUTURE side is trimmed: notes that started earlier but are
+        // still un-ended (long holds/slides, SlideOK tails) are always scanned.
+        // Correctness needs time-ordered lists (the loader appends in chart
+        // order) and monotonic simTime (guarded by the re-anchor below).
+        public const float SIM_SCAN_HORIZON_SEC = 1f;
+
         float _acc;
         float _lastSimNoteTime;
         public long TotalTicks { get; private set; }
+
+        // Per-list cursors: first index not known-ended. isEnd is terminal
+        // within a play (only seek/load un-end notes, and those paths reset
+        // these), so every note before the cursor is skipped exactly.
+        int _tapCursor;
+        int _holdCursor;
+        int _slideCursor;
+        int _touchCursor;
+        int _touchHoldCursor;
 
         public void Reset()
         {
             _acc = 0;
             _lastSimNoteTime = 0;
             TotalTicks = 0;
+            ResetCursors();
+        }
+
+        void ResetCursors()
+        {
+            _tapCursor = 0;
+            _holdCursor = 0;
+            _slideCursor = 0;
+            _touchCursor = 0;
+            _touchHoldCursor = 0;
         }
 
         /// <summary>Advance the fixed-step simulation. noteTime is TimeProvider's NoteTime.</summary>
@@ -68,8 +95,11 @@ namespace MajdataViewX.Managers
         {
             var delta = noteTime - _lastSimNoteTime;
             _lastSimNoteTime = noteTime;
-            if (delta <= 0 || delta > MAX_GAP_SEC) { _acc = 0; return; } // reset/seek: re-anchor
-            if (delta > 1.5f)
+            // Reset/seek/pause: re-anchor and drop the elapsed sim time. Any
+            // non-monotonic jump also invalidates the per-list cursors (seek
+            // un-ends notes via ResetLoadedNote), so reset them here too.
+            if (delta <= 0 || delta > MAX_GAP_SEC) { _acc = 0; ResetCursors(); return; }
+            if (DevLogs && delta > 1.5f)
                 Debug.Log($"[dbg][sim] big catch-up delta={delta:F2}s");
 
             // Cap must cover this frame's advance: below 10 FPS (incl. low-fps export) the window
@@ -94,9 +124,9 @@ namespace MajdataViewX.Managers
         void Tick(float simTime, in SimContext ctx)
         {
             TotalTicks++;
-            if (TotalTicks == 1)
+            if (DevLogs && TotalTicks == 1)
                 Debug.Log($"[dbg][sim] first tick simTime={simTime:F3}");
-            if ((TotalTicks & 511) == 0)
+            if (DevLogs && (TotalTicks & 511) == 0)
                 Debug.Log($"[dbg][sim] tick={TotalTicks} simTime={simTime:F3}");
             var mode = NoteHelper.Settings.AutoPlayMode;
             // Always reset the per-tick counters (the Disable path self-cleans too, without relying on a mode-switch ResetState).
@@ -118,9 +148,17 @@ namespace MajdataViewX.Managers
 
         void UpdateTaps(float simTime, AutoPlayMode mode, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.Taps.Length; i++)
+            var len = ctx.Taps.Length;
+            while (_tapCursor < len && ctx.Taps.ElementRef(_tapCursor).IsEnd) _tapCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _tapCursor; i < len; i++)
             {
                 ref var tap = ref ctx.Taps.ElementRef(i);
+                // Time-ordered: no later tap can be live either. (The
+                // timing < 0 early-out below stays a `continue`, not a
+                // `break`: mine taps judge up to GOOD ms early, so a future
+                // non-mine may precede a live mine in the same list.)
+                if (tap.Time > horizon) break;
                 if (tap.IsEnd) continue;
                 var timing = simTime - tap.Time;
                 // Notes are time-ordered, so later notes could early-out; `continue` is used uniformly to match the other types.
@@ -219,9 +257,13 @@ namespace MajdataViewX.Managers
 
         void UpdateHolds(float simTime, AutoPlayMode mode, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.Holds.Length; i++)
+            var len = ctx.Holds.Length;
+            while (_holdCursor < len && ctx.Holds.ElementRef(_holdCursor).isEnd) _holdCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _holdCursor; i < len; i++)
             {
                 ref var hold = ref ctx.Holds.ElementRef(i);
+                if (hold.time > horizon) break;
                 if (hold.isEnd) continue;
                 var timing = simTime - hold.time;
                 if (timing < SIM_AUTOPLAY_START_SEC) continue;
@@ -366,9 +408,13 @@ namespace MajdataViewX.Managers
 
         void UpdateTouches(float simTime, AutoPlayMode mode, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.Touches.Length; i++)
+            var len = ctx.Touches.Length;
+            while (_touchCursor < len && ctx.Touches.ElementRef(_touchCursor).isEnd) _touchCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _touchCursor; i < len; i++)
             {
                 ref var touch = ref ctx.Touches.ElementRef(i);
+                if (touch.time > horizon) break;
                 if (touch.isEnd) continue;
                 var timing = simTime - touch.time;
                 if (touch.coverageId < 0 && NoteHelper.IsSimulated) continue;
@@ -474,9 +520,13 @@ namespace MajdataViewX.Managers
 
         void UpdateTouchHolds(float simTime, AutoPlayMode mode, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.TouchHolds.Length; i++)
+            var len = ctx.TouchHolds.Length;
+            while (_touchHoldCursor < len && ctx.TouchHolds.ElementRef(_touchHoldCursor).isEnd) _touchHoldCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _touchHoldCursor; i < len; i++)
             {
                 ref var th = ref ctx.TouchHolds.ElementRef(i);
+                if (th.time > horizon) break;
                 if (th.isEnd) continue;
                 var timing = simTime - th.time;
                 if (timing < SIM_AUTOPLAY_START_SEC) continue;
@@ -610,9 +660,16 @@ namespace MajdataViewX.Managers
 
         void UpdateSlides(float simTime, AutoPlayMode mode, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.Slides.Length; i++)
+            var len = ctx.Slides.Length;
+            while (_slideCursor < len && ctx.Slides.ElementRef(_slideCursor).isEnd) _slideCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _slideCursor; i < len; i++)
             {
                 ref var slide = ref ctx.Slides.ElementRef(i);
+                // Ordered by tapTime (loader appends in chart order);
+                // shootTime follows with a small delay, so a slide whose
+                // tap is past the horizon cannot be live either.
+                if (slide.tapTime > horizon) break;
                 if (slide.isEnd || slide.isSlideEnd ||
                    (slide.isJudged && simTime > slide.judgeTime + InputManager.DJAUTO_SLIDE_RELEASE_DELAY_SEC)
                 ) continue;
@@ -1007,9 +1064,13 @@ namespace MajdataViewX.Managers
         /// <summary>Disable mode only advances mine slides (no hand input at all).</summary>
         void UpdateSlidesMine(float simTime, in SimContext ctx)
         {
-            for (int i = 0; i < ctx.Slides.Length; i++)
+            var len = ctx.Slides.Length;
+            while (_slideCursor < len && ctx.Slides.ElementRef(_slideCursor).isEnd) _slideCursor++;
+            var horizon = simTime + SIM_SCAN_HORIZON_SEC;
+            for (int i = _slideCursor; i < len; i++)
             {
                 ref var slide = ref ctx.Slides.ElementRef(i);
+                if (slide.tapTime > horizon) break;
                 if (slide.isEnd || slide.isSlideEnd ||
                    (slide.isJudged && simTime > slide.judgeTime + InputManager.DJAUTO_SLIDE_RELEASE_DELAY_SEC)
                 ) continue;

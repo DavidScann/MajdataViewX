@@ -1,56 +1,39 @@
 using Cysharp.Threading.Tasks;
 using JetBrains.Annotations;
-using MajdataViewX.Native;
-using MajdataViewX.Types.Enums;
+using MajdataPlay.FFmpeg;
 using MajdataViewX.Types.Rendering;
-using MajdataViewX.Utils;
+using MajdataViewX.Types.Enums;
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine;
-using UnityEngine.UI;
 using static MajdataViewX.Base.MajCtx;
 
 namespace MajdataViewX.Managers
 {
+    /// <summary>
+    /// 导出录像。画面由同一 GameObject 上的 <see cref="FFmpegCameraCapturer"/> 采集，
+    /// 音轨由 <see cref="AudioManager"/> 离线混音，停止后经 <see cref="FFmpegMediaMuxer"/> 封装进最终 MP4。
+    /// </summary>
+    /// <remarks>
+    /// 视频先写入同目录的临时文件：capturer 只录视频，封装需要已收尾的容器，
+    /// 且 muxer 复制视频包、不重新编码，所以音频只能在停止之后并入。
+    /// </remarks>
     public class ScreenRecorder : MonoBehaviour
     {
-        private const string EncoderDllName = "RenderingOut";
-        private static Material? _flipMaterial;
+        /// <summary>最终输出文件名，位于谱面目录。</summary>
+        private const string FinalName = "out.mp4";
+        /// <summary>仅含视频的中间文件名，封装成功后删除。</summary>
+        private const string TempVideoName = "out.video.mp4";
+        /// <summary>目标码率下限，避免小窗口导出码率过低。</summary>
+        private const long MinimumBitRate = 400_000;
+        /// <summary>离线导出没有实时约束，取满 <see cref="FFmpegCameraCapturer.BufferedFrameLimit"/> 允许的缓冲数以吸收编码抖动。</summary>
+        private const int MaximumBufferedFrames = 8;
 
-        [DllImport(EncoderDllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern IntPtr video_encoder_create(
-            int quality,
-            int width,
-            int height,
-            int fps,
-            [MarshalAs(UnmanagedType.LPStr)] string filename);
-
-        [DllImport(EncoderDllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern int video_encoder_submit_frame(
-            IntPtr encoder,
-            IntPtr nativeTexture);
-
-        [DllImport(EncoderDllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern int video_encoder_mux_audio(
-            IntPtr encoder,
-            IntPtr pcmData,
-            int pcmLengthBytes,
-            int sampleRate,
-            int channels);
-
-        [DllImport(EncoderDllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern void video_encoder_free(IntPtr encoder);
-
-        Text errText;
-        Canvas exportOverlayCanvas;
-        RawImage exportPreviewImage;
-        Text exportOverlayText;
-        float exportFpsWindowAccum;
-        int exportFpsWindowFrames;
-        float exportFps;
-        double _exportOverlayLastRealTime;
+        private FFmpegCameraCapturer _capturer;
+        /// <summary>保留场景里配置的编码器偏好，只覆盖尺寸、帧率与码率。</summary>
+        private EncoderOptions _baseOptions;
 
         public bool IsRecording { get; private set; }
 
@@ -61,110 +44,25 @@ namespace MajdataViewX.Managers
 
         private void Start()
         {
-            errText = GameObject.Find("ErrText").GetComponent<Text>();
-            CreateExportOverlay();
-        }
-
-        private void CreateExportOverlay()
-        {
-            // Screen Space Overlay renders to the window regardless of the main
-            // camera's target texture, so it stays visible while the scene is
-            // being rendered into the export render target. It is not part of
-            // the recorded video.
-            // Reuse an existing overlay if one survived a scene reload.
-            var existing = GameObject.Find("ExportOverlay");
-            if (existing != null)
+            _capturer = GetComponent<FFmpegCameraCapturer>();
+            if (_capturer == null)
             {
-                exportOverlayCanvas = existing.GetComponent<Canvas>();
-                exportPreviewImage = existing.transform.Find("ExportPreviewImage")?.GetComponent<RawImage>();
-                exportOverlayText = existing.transform.Find("ExportStatusText")?.GetComponent<Text>();
-                if (exportOverlayCanvas != null && exportOverlayText != null)
-                {
-                    exportOverlayCanvas.enabled = false;
-                    return;
-                }
+                _wsServer.Error("ScreenRecorder requires an FFmpegCameraCapturer on the same GameObject.");
+                return;
             }
 
-            var overlayGo = new GameObject("ExportOverlay");
-            DontDestroyOnLoad(overlayGo);
-            exportOverlayCanvas = overlayGo.AddComponent<Canvas>();
-            exportOverlayCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            exportOverlayCanvas.sortingOrder = 999;
+            // Options 每次录制都会被替换成新对象，这里持有的是场景序列化的那份配置。
+            _baseOptions = _capturer.Options;
 
-            var scaler = overlayGo.AddComponent<UnityEngine.UI.CanvasScaler>();
-            scaler.uiScaleMode = UnityEngine.UI.CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920, 1080);
-            scaler.matchWidthOrHeight = 0.5f;
-
-            // Full-screen preview of the export render target. While the main
-            // camera renders into the RT, the screen backbuffer is never
-            // repainted (stale idle frame + overlay text ghosting on top of
-            // itself). Drawing the RT here repaints the whole window every frame.
-            var imageGo = new GameObject("ExportPreviewImage");
-            imageGo.transform.SetParent(overlayGo.transform, false);
-            exportPreviewImage = imageGo.AddComponent<RawImage>();
-            exportPreviewImage.raycastTarget = false;
-            var imageRect = (RectTransform)exportPreviewImage.transform;
-            imageRect.anchorMin = Vector2.zero;
-            imageRect.anchorMax = Vector2.one;
-            imageRect.offsetMin = Vector2.zero;
-            imageRect.offsetMax = Vector2.zero;
-
-            var textGo = new GameObject("ExportStatusText");
-            textGo.transform.SetParent(overlayGo.transform, false);
-            exportOverlayText = textGo.AddComponent<Text>();
-            exportOverlayText.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            exportOverlayText.fontSize = 48;
-            exportOverlayText.fontStyle = FontStyle.Bold;
-            exportOverlayText.alignment = TextAnchor.MiddleCenter;
-            exportOverlayText.color = Color.white;
-            exportOverlayText.horizontalOverflow = HorizontalWrapMode.Overflow;
-            exportOverlayText.verticalOverflow = VerticalWrapMode.Overflow;
-
-            var shadow = textGo.AddComponent<Shadow>();
-            shadow.effectColor = new Color(0, 0, 0, 0.8f);
-            shadow.effectDistance = new Vector2(2, -2);
-
-            var rect = (RectTransform)exportOverlayText.transform;
-            rect.anchorMin = Vector2.zero;
-            rect.anchorMax = Vector2.one;
-            rect.offsetMin = Vector2.zero;
-            rect.offsetMax = Vector2.zero;
-
-            exportOverlayCanvas.enabled = false;
-        }
-
-        private void UpdateExportOverlay(double recordingElapsedTime, double totalTime)
-        {
-            if (exportOverlayCanvas == null) return;
-
-            // Time.unscaledDeltaTime is pinned by Time.captureDeltaTime during
-            // export, so measure real time for the actual render/export speed.
-            var now = Time.realtimeSinceStartupAsDouble;
-            var delta = (float)(now - _exportOverlayLastRealTime);
-            _exportOverlayLastRealTime = now;
-
-            exportFpsWindowAccum += delta;
-            exportFpsWindowFrames++;
-            if (exportFpsWindowAccum >= 0.5f)
-            {
-                exportFps = exportFpsWindowFrames / exportFpsWindowAccum;
-                exportFpsWindowAccum = 0f;
-                exportFpsWindowFrames = 0;
-            }
-
-            var percent = totalTime > 0
-                ? Math.Clamp(recordingElapsedTime / totalTime, 0, 1) * 100
-                : 0;
-
-            exportOverlayText.text =
-                $"Exporting...\n{percent:F2}%\n{exportFps:F0} FPS";
+            // 导出走的是 Time.captureFramerate 的离线定步渲染：引擎每渲染一帧就推进恰好 1/fps，
+            // 所以帧号必须按“渲染帧计数”给，缓冲也没有实时压力，直接拉满以减少丢帧。
+            _capturer.CaptureClock = CameraCaptureClock.RenderFrame;
+            _capturer.BufferedFrameLimit = MaximumBufferedFrames;
         }
 
         public async UniTask StartRecording(string maidataPath,
             int fps, ExportQuality quality, int exportWidth, int exportHeight, ExportCodec codec,
-            double recordEndTime,
-            [CanBeNull] Action onStart = null)
+            double recordEndTime, [CanBeNull] Action onStart = null)
         {
             QualitySettings.vSyncCount = 0;
             try
@@ -184,8 +82,7 @@ namespace MajdataViewX.Managers
 
         private async UniTask CaptureScreen(string maidataPath,
             int fps, ExportQuality quality, int exportWidth, int exportHeight, ExportCodec codec,
-            double recordEndTime,
-            [CanBeNull] Action onStart = null)
+            double recordEndTime, [CanBeNull] Action onStart = null)
         {
             if (fps <= 0)
             {
@@ -193,240 +90,96 @@ namespace MajdataViewX.Managers
                 return;
             }
 
-            var width = exportWidth > 0 ? exportWidth : Screen.width;
-            var height = exportHeight > 0 ? exportHeight : Screen.height;
-            // H.264 (NV12) requires even dimensions; crop odd pixels so
-            // encoding always succeeds.
-            width &= ~1;
-            height &= ~1;
+            if (_capturer == null)
+            {
+                _wsServer.Error("Encoding cannot start: no FFmpegCameraCapturer is attached.");
+                return;
+            }
 
-            const string finalName = "out.mp4";
+            // H.264 (NV12) requires even dimensions
+            // crop odd pixels so encoding always succeeds.
+            var width = (exportWidth > 0 ? exportWidth : Screen.width) & ~1;
+            var height = (exportHeight > 0 ? exportHeight : Screen.height) & ~1;
+            if (width < 2 || height < 2)
+            {
+                _wsServer.Error($"Encoding cannot start: {Screen.width}x{Screen.height} is too small to crop.");
+                return;
+            }
 
-            IsRecording = true;
+            var finalPath = Path.GetFullPath(Path.Combine(maidataPath, FinalName));
+            var tempVideoPath = Path.GetFullPath(Path.Combine(maidataPath, TempVideoName));
+            Directory.CreateDirectory(Path.GetDirectoryName(finalPath) ?? maidataPath);
+
             var frameDuration = 1.0 / fps;
             var recordingElapsedTime = 0.0;
+            var mixedFrames = 0L;
+            var audioStarted = false;
+            var capturerStopped = false;
             var outputSucceeded = false;
-            var captureTexture = new RenderTexture(
-                width,
-                height,
-                24,
-                RenderTextureFormat.BGRA32)
+
+            _capturer.Options = CreateOptions(width, height, fps, quality);
+            _capturer.Options.Format = codec switch
             {
-                name = "Screen Recorder Capture",
-                antiAliasing = 1,
-                useMipMap = false,
-                autoGenerateMips = false
+                ExportCodec.HEVC => VideoEncodingFormat.HEVC,
+                ExportCodec.AV1 => VideoEncodingFormat.AV1,
+                _ => VideoEncodingFormat.H264
             };
-            var encoder = IntPtr.Zero;
 
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            const string tempVideoName = "temp.mp4";
-            const string tempWavName = "temp.wav";
-            var tempVideoPath = Path.Combine(maidataPath, tempVideoName);
-            var tempWavPath = Path.Combine(maidataPath, tempWavName);
-            var pipeProc = default(FFmpegPipe.PipeProcess);
-            Texture2D cpuTex = null;
-#endif
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-            // The camera renders into captureTexture bottom-up; RenderingOut
-            // reads texture rows top-down. Blit through the ExportFlip shader
-            // (inverts the V coordinate) so the encoder receives upright
-            // frames - the Windows equivalent of the Linux ffmpeg vflip.
-            var flipTexture = new RenderTexture(
-                width,
-                height,
-                0,
-                RenderTextureFormat.BGRA32)
+            // 音轨的 0 号采样与视频第 0 帧是同一时刻：两者都在录制真正开始时启动。
+            void OnStarted(FFmpegCameraCapturer capturer)
             {
-                name = "Screen Recorder Flip",
-                antiAliasing = 1,
-                useMipMap = false,
-                autoGenerateMips = false
-            };
-            if (_flipMaterial == null)
-            {
-                // The shader lives in Resources/ so it ships in player builds;
-                // Shader.Find would fail because Unity strips unreferenced
-                // shaders from standalone builds.
-                var flipShader = Resources.Load<Shader>("ExportFlip");
-                if (flipShader == null)
-                    throw new InvalidOperationException(
-                        "ExportFlip shader not found; export pipeline cannot correct frame orientation.");
-                _flipMaterial = new Material(flipShader);
-            }
-#endif
-            var mainCamera = Camera.main;
-            var prevTargetTexture = mainCamera != null ? mainCamera.targetTexture : null;
-
-            try
-            {
-                if (!captureTexture.Create())
-                    throw new InvalidOperationException(
-                        "Could not create the screen recorder render target.");
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                if (!flipTexture.Create())
-                    throw new InvalidOperationException(
-                        "Could not create the screen recorder flip target.");
-#endif
-
-                // Render the scene natively into the capture target at the export
-                // resolution (e.g. 3840x2160) instead of capturing the window at
-                // its current size. The main camera is restored in the finally block.
-                if (mainCamera != null)
-                    mainCamera.targetTexture = captureTexture;
-
-                var outPath = Path.Combine(maidataPath, finalName);
-                if (File.Exists(outPath)) File.Delete(outPath);
-
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                encoder = video_encoder_create(
-                    (int)quality,
-                    width,
-                    height,
-                    fps,
-                    outPath);
-                if (encoder == IntPtr.Zero)
-                    throw new InvalidOperationException(
-                        "RenderingOut could not create the video encoder.");
-#elif UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-                if (File.Exists(tempVideoPath)) File.Delete(tempVideoPath);
-                if (File.Exists(tempWavPath)) File.Delete(tempWavPath);
-
-                var videoArgs = FfmpegEncoder.BuildVideoArgs(width, height, fps, quality, codec);
-                var videoCmd = $"cd \"{maidataPath}\" && {FfmpegEncoder.Binary} " +
-                    $"-hide_banner -y -f rawvideo -pix_fmt rgba -s {width}x{height} -r {fps} -i - " +
-                    $"{videoArgs} -movflags +faststart \"{tempVideoName}\"";
-                pipeProc = FFmpegPipe.Spawn(videoCmd);
-                if (!pipeProc.IsValid)
-                    throw new InvalidOperationException(
-                        "FFmpeg could not be started. Make sure ffmpeg is installed and in PATH.");
-                cpuTex = new Texture2D(width, height, TextureFormat.RGBA32, false);
-#else
-                throw new PlatformNotSupportedException(
-                    "Video export is only supported on Windows and Linux.");
-#endif
-
                 onStart?.Invoke();
                 _audioManager.BeginRecordingAudio(_timeProvider.AudioTime, _timeProvider.CurrentSpeed);
+                audioStarted = true;
+            }
 
-                // The record covers the song from the starting position to
-                // recordEndTime (last note end + All Perfect banner, capped at
-                // the track end), both in AudioTime (song timeline) units.
-                // In Record mode AudioTime starts at startAt minus the 5s
-                // song-detail intro, so the start can be negative - keep it
-                // as-is: the loop advances one export frame per rendered frame
-                // in lockstep with TimeProvider's record-mode clock, so the
-                // window must span the full AudioTime range.
-                var recordStartTime = (double)_timeProvider.AudioTime;
-                var totalTime = Math.Max(0.01, recordEndTime - recordStartTime);
-                exportFpsWindowAccum = 0f;
-                exportFpsWindowFrames = 0;
-                exportFps = fps;
-                _exportOverlayLastRealTime = Time.realtimeSinceStartupAsDouble;
-                if (exportOverlayCanvas != null)
+            // 音轨帧与视频帧共用同一个帧号：capturer 每收下一帧渲染就递增一次计数，
+            // 这里按它的计数补混音频，缓冲满丢帧时音轨同步少混一帧，导出后两者严格等长。
+            void MixCapturedFrames()
+            {
+                var capturedFrames = _capturer.CapturedFrames;
+                while (mixedFrames < capturedFrames)
                 {
-                    if (exportPreviewImage != null)
-                        exportPreviewImage.texture = captureTexture;
-                    exportOverlayCanvas.enabled = true;
-                }
-
-                // The All Perfect stop normally ends the loop; allow a small
-                // overrun so a missing/late banner cannot cut the last note.
-                while (IsRecording && recordingElapsedTime < totalTime + 1.0)
-                {
-                    await UniTask.WaitForEndOfFrame(this);
                     var frameEndTime = recordingElapsedTime + frameDuration;
                     _audioManager.UpdateRecordingAudioFrame(recordingElapsedTime, frameEndTime);
-
-                    UpdateExportOverlay(recordingElapsedTime, totalTime);
-
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                    // Flip the freshly rendered frame upright before the
-                    // encoder's top-down read.
-                    Graphics.Blit(captureTexture, flipTexture, _flipMaterial);
-
-                    var nativeTexture = flipTexture.GetNativeTexturePtr();
-                    if (nativeTexture == IntPtr.Zero)
-                        throw new InvalidOperationException(
-                            "The screen recorder flip target has no native texture.");
-
-                    var submitResult = video_encoder_submit_frame(encoder, nativeTexture);
-                    if (submitResult < 0)
-                        throw new InvalidOperationException(
-                            $"RenderingOut failed to encode a video frame ({submitResult}).");
-#elif UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-                    // ReadPixels from the camera's render target (bottom-up,
-                    // hence the vflip in the ffmpeg args). The generic
-                    // GetRawTextureData<byte> returns a zero-copy NativeArray
-                    // view; the non-generic overload would allocate an 8MB
-                    // copy per frame and stall the export in a GC spiral.
-                    RenderTexture.active = captureTexture;
-                    cpuTex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                    RenderTexture.active = null;
-                    var raw = cpuTex.GetRawTextureData<byte>();
-                    if (FFmpegPipe.Write(pipeProc, raw) < 0)
-                        throw new InvalidOperationException(
-                            "FFmpeg pipe write failed.");
-#else
-                    throw new PlatformNotSupportedException(
-                        "Video export is only supported on Windows and Linux.");
-#endif
-
                     recordingElapsedTime = frameEndTime;
+                    mixedFrames++;
                 }
+            }
 
-                // The loop ends at the All Perfect stop (all notes judged +
-                // banner), which can differ slightly from the chart-derived
-                // estimate (record start also subtracts the 5s song-detail
-                // intro), so snap the counter to 100% on completion.
-                UpdateExportOverlay(totalTime, totalTime);
-
-                _audioManager.EndRecordingAudio((float)recordingElapsedTime);
-
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                MuxRecordingAudio(encoder);
-                FreeEncoder(ref encoder);
-#elif UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-                var tEnc = Time.realtimeSinceStartup;
-                FFmpegPipe.ClosePipe(pipeProc);
-                var exitCode = FFmpegPipe.Wait(pipeProc);
-                Debug.Log($"[ScreenRecorder] encoder done in {(Time.realtimeSinceStartup - tEnc) * 1000:F0}ms (exit {exitCode})");
-                if (exitCode != 0)
-                    throw new InvalidOperationException(
-                        $"FFmpeg video encode failed (exit code {exitCode}).");
-
-                var tWav = Time.realtimeSinceStartup;
-                var pcmData = _audioManager.GetRecordingBuffer(out var sampleCount);
-                if (sampleCount > 0)
+            IsRecording = true;
+            _capturer.Started += OnStarted;
+            try
+            {
+                File.Delete(finalPath);
+                File.Delete(tempVideoPath);
+                await _capturer.StartRecordingAsync(tempVideoPath);
+                if (!audioStarted)
                 {
-                    WavFileWriter.WriteFile(
-                        tempWavPath,
-                        AudioManager.SAMPLERATE,
-                        AudioManager.CHANNELS,
-                        pcmData.ToArray());
+                    throw new InvalidOperationException("Recording started without its audio buffer.");
                 }
-                Debug.Log($"[ScreenRecorder] wav written in {(Time.realtimeSinceStartup - tWav) * 1000:F0}ms");
 
-                var tMux = Time.realtimeSinceStartup;
-                var muxCmd = $"cd \"{maidataPath}\" && {FfmpegEncoder.Binary} " +
-                    FfmpegEncoder.BuildMuxArgs(tempVideoName, tempWavName, finalName);
-                var muxProc = FFmpegPipe.SpawnSimple(muxCmd);
-                if (!muxProc.IsValid)
-                    throw new InvalidOperationException(
-                        "FFmpeg could not be started for audio muxing.");
-                var muxExit = FFmpegPipe.Wait(muxProc);
-                Debug.Log($"[ScreenRecorder] mux done in {(Time.realtimeSinceStartup - tMux) * 1000:F0}ms (exit {muxExit})");
-                if (muxExit != 0)
-                    throw new InvalidOperationException(
-                        $"FFmpeg audio mux failed (exit code {muxExit}).");
+                while (IsRecording)
+                {
+                    await UniTask.WaitForEndOfFrame(this);
+                    // 录制暂停时视频时钟冻结，计时与音频一起停住，避免音画越走越偏。
+                    if (_capturer.IsPaused)
+                    {
+                        continue;
+                    }
 
-                if (File.Exists(tempVideoPath)) File.Delete(tempVideoPath);
-                if (File.Exists(tempWavPath)) File.Delete(tempWavPath);
-#else
-                throw new PlatformNotSupportedException(
-                    "Video export is only supported on Windows and Linux.");
-#endif
-                outputSucceeded = true;
+                    MixCapturedFrames();
+                    if (_timeProvider.AudioTime >= recordEndTime)
+                        IsRecording = false;
+                }
+
+                IsRecording = false;
+                // 先停采把帧数定死，再补齐最后一帧的音频，避免停采与收尾之间多出的帧只进了视频。
+                await _capturer.StopRecordingAsync();
+                MixCapturedFrames();
+                _audioManager.EndRecordingAudio((float)recordingElapsedTime);
+                capturerStopped = true;
+                outputSucceeded = await MuxRecordingAudio(tempVideoPath, finalPath);
             }
             catch (Exception e)
             {
@@ -436,86 +189,141 @@ namespace MajdataViewX.Managers
             finally
             {
                 IsRecording = false;
-                try
+                _capturer.Started -= OnStarted;
+                if (!capturerStopped)
                 {
-                    FreeEncoder(ref encoder);
-                }
-                catch (Exception ex)
-                {
-                    outputSucceeded = false;
-                    Debug.LogException(ex);
-                    _wsServer.Error(ex);
-                }
-
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-                if (pipeProc.IsValid)
-                {
-                    try
-                    {
-                        FFmpegPipe.Kill(pipeProc);
-                        FFmpegPipe.ClosePipe(pipeProc);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogException(ex);
-                    }
-                }
-                if (cpuTex != null)
-                    Destroy(cpuTex);
-#endif
-
-                // Restore the main camera to its original render target.
-                if (mainCamera != null)
-                    mainCamera.targetTexture = prevTargetTexture;
-
-                if (exportOverlayCanvas != null)
-                {
-                    if (exportPreviewImage != null)
-                        exportPreviewImage.texture = null;
-                    exportOverlayCanvas.enabled = false;
+                    await StopCapturerQuietlyAsync();
                 }
 
                 _audioManager.ReleaseRecordingAudio();
-                var resultPath = Path.Combine(maidataPath, finalName);
-                if (outputSucceeded && File.Exists(resultPath))
-                    OpenFileLocation(resultPath);
+                if (!outputSucceeded && File.Exists(tempVideoPath))
+                {
+                    // 封装或录制失败时也留下可用产物，不丢弃已经编码的画面。
+                    try
+                    {
+                        MoveReplace(tempVideoPath, finalPath);
+                        outputSucceeded = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        _wsServer.Error(ex);
+                    }
+                }
 
-                RenderTexture.active = null;
-                captureTexture.Release();
-                Destroy(captureTexture);
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-                flipTexture.Release();
-                Destroy(flipTexture);
-#endif
+                if (outputSucceeded && File.Exists(finalPath))
+                {
+                    OpenFileLocation(finalPath);
+                }
             }
         }
 
-        private static unsafe void MuxRecordingAudio(IntPtr encoder)
+        /// <summary>把录好的音频混入已收尾的视频，失败时保留纯视频。</summary>
+        /// <param name="videoPath">capturer 写出的临时视频文件。</param>
+        /// <param name="finalPath">最终输出路径。</param>
+        /// <returns>True 当最终文件已经生成（带音轨或退化为纯视频）。</returns>
+        private async UniTask<bool> MuxRecordingAudio(string videoPath, string finalPath)
         {
             var pcmData = _audioManager.GetRecordingBuffer(out var sampleCount);
-            if (sampleCount == 0)
-                return;
+            if (sampleCount <= 0)
+            {
+                _wsServer.Error("The recording audio buffer is empty; writing a video-only file.");
+                MoveReplace(videoPath, finalPath);
+                return true;
+            }
 
-            var pcmDataPointer = (IntPtr)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(pcmData);
-            var muxResult = video_encoder_mux_audio(
-                encoder,
-                pcmDataPointer,
-                checked(sampleCount * sizeof(float)),
-                AudioManager.SAMPLERATE,
-                AudioManager.CHANNELS);
-            if (muxResult < 0)
-                throw new InvalidOperationException(
-                    $"RenderingOut failed to mux the recorded audio ({muxResult}).");
+            try
+            {
+                var pcmByteCount = checked(sampleCount * sizeof(float));
+                UnmanagedMemoryStream pcm;
+                unsafe
+                {
+                    var pcmPointer = (byte*)pcmData.GetUnsafeReadOnlyPtr();
+                    pcm = new UnmanagedMemoryStream(pcmPointer, pcmByteCount);
+                }
+
+                await using (pcm)
+                await using (var output = new FileStream(finalPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 16))
+                {
+                    // 音频缓冲从录制起点开始，音轨原点与视频原点一致，不需要额外延迟。
+                    await UniTask.RunOnThreadPool(() => FFmpegMediaMuxer.Mux(
+                        videoPath,
+                        pcm,
+                        AudioManager.SAMPLE_RATE,
+                        AudioManager.CHANNELS,
+                        output,
+                        MediaContainerFormat.MP4,
+                        TimeSpan.Zero));
+                }
+
+                File.Delete(videoPath);
+                return true;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                Debug.LogException(e);
+                _wsServer.Error(e);
+                if (File.Exists(finalPath))
+                {
+                    File.Delete(finalPath);
+                }
+
+                MoveReplace(videoPath, finalPath);
+                return true;
+            }
         }
 
-        private static void FreeEncoder(ref IntPtr encoder)
+        /// <summary>把已完成的文件覆盖写入目标路径。</summary>
+        /// <param name="source">源文件，移动后删除。</param>
+        /// <param name="destination">目标路径，存在时被覆盖。</param>
+        private static void MoveReplace(string source, string destination)
         {
-            if (encoder == IntPtr.Zero)
-                return;
+            File.Copy(source, destination, true);
+            File.Delete(source);
+        }
 
-            var encoderToFree = encoder;
-            encoder = IntPtr.Zero;
-            video_encoder_free(encoderToFree);
+        /// <summary>停止 capturer 并吞掉收尾异常，供异常路径使用。</summary>
+        private async UniTask StopCapturerQuietlyAsync()
+        {
+            try
+            {
+                await _capturer.StopRecordingAsync();
+            }
+            catch (Exception e)
+            {
+                _wsServer.Error(e);
+            }
+        }
+
+
+
+        /// <summary>把导出质量换算成编码选项，沿用场景里配置的后端、格式与线程数。</summary>
+        private EncoderOptions CreateOptions(int width, int height, int fps, ExportQuality quality)
+        {
+            var bitsPerPixel = quality switch
+            {
+                ExportQuality.Low => 0.02,
+                ExportQuality.Medium => 0.04,
+                ExportQuality.High => 0.07,
+                ExportQuality.Ultra => 0.12,
+                _ => 0.07
+            };
+            // 目标码率按每像素每帧位数换算并取整到 kBit/s。
+            // VBR 的下限（rc_min_rate）在编码器里已经是 0，压体积只能压目标与峰值；峰值只留半倍余量。
+            var bitRate = Math.Max(
+                (long)(width * (double)height * fps * bitsPerPixel / 1000) * 1000,
+                MinimumBitRate);
+            return new EncoderOptions
+            {
+                Width = width,
+                Height = height,
+                FrameRate = fps,
+                PreferredEncoderType = _baseOptions.PreferredEncoderType,
+                Format = _baseOptions.Format,
+                MaximumSoftwareThreads = Math.Min(Environment.ProcessorCount, 8),
+                BitRate = bitRate,
+                MaximumBitRate = bitRate * 3 / 2,
+                RateControlMode = VideoRateControlMode.VBR
+            };
         }
 
 

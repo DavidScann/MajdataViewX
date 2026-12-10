@@ -1,4 +1,5 @@
 using ManagedBass;
+using MajdataViewX.Utils;
 using System;
 
 namespace MajdataViewX.Types.Audio
@@ -20,6 +21,7 @@ namespace MajdataViewX.Types.Audio
         /// 全部作用于它。<see cref="PlayOneShot"/> 不改写本字段（它另取临时通道）。
         /// </summary>
         private readonly int _mainChannel;
+        private readonly bool _isStream;
 
         private float _volume;
         private double _length;
@@ -73,8 +75,18 @@ namespace MajdataViewX.Types.Audio
         /// <param name="max">最大并发播放数（<see cref="PlayOneShot"/> 重叠触发用）。</param>
         public AudioSample(string file, int max = 1)
         {
-            _handle = Bass.SampleLoad(file, 0, 0, max, BassFlags.SampleOverrideLongestPlaying);
-            _mainChannel = Bass.SampleGetChannel(_handle);
+            _isStream = max == 1;
+            if (_isStream)
+            {
+                _handle = BassHelper.CreateStream(file, 0, 0, BassFlags.Prescan);
+                _mainChannel = _handle;
+            }
+            else
+            {
+                _handle = Bass.SampleLoad(file, 0, 0, max, BassFlags.SampleOverrideLongestPlaying);
+                if (_handle == 0) throw new InvalidOperationException($"Cannot load audio sample '{file}': {Bass.LastError}");
+                _mainChannel = Bass.SampleGetChannel(_handle);
+            }
 
             _length = Bass.ChannelBytes2Seconds(
                 _mainChannel,
@@ -124,7 +136,7 @@ namespace MajdataViewX.Types.Audio
         /// </summary>
         public void PlayOneShot()
         {
-            var ch = Bass.SampleGetChannel(_handle);
+            var ch = _isStream ? _mainChannel : Bass.SampleGetChannel(_handle);
             Bass.ChannelSetAttribute(
                 ch,
                 ChannelAttribute.Volume,
@@ -134,7 +146,8 @@ namespace MajdataViewX.Types.Audio
 
         public void Dispose()
         {
-            Bass.SampleFree(_handle);
+            if (_isStream) Bass.StreamFree(_handle);
+            else Bass.SampleFree(_handle);
         }
     }
 }

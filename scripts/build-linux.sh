@@ -5,19 +5,18 @@
 # Usage:
 #   scripts/build-linux.sh                          # build only, no tag/push
 #   scripts/build-linux.sh --release                # build + tag + push + release
-#   scripts/build-linux.sh --release --version v6.0.0-linux.2
+#   scripts/build-linux.sh --release --version v6.2.0-linux.2
 #   scripts/build-linux.sh --release --dry-run      # show what would happen
 #
 # Environment overrides:
-#   UNITY_PATH       Path to the Unity editor binary (default: /home/davidscann/Unity/Hub/Editor/6000.3.19f1/Editor/Unity)
+#   UNITY_PATH       Path to the Unity editor binary (default: /home/davidscann/Unity/Hub/Editor/6000.7.0b11/Editor/Unity)
 #   DOTNET_PATH      Path to dotnet (default: dotnet on $PATH)
 #   EDITOR_REPO      Path to MajdataEdit-Neo checkout (default: ../MajdataEdit-Neo-Linux)
 #   BUNDLE_NAME      Output bundle dir name (default: MajdataX-Linux-<VERSION>)
-#   IL2CPP_CONFIG    release (default, fast) or master (full LTO, slow)
 #   SKIP_UNITY       If set, skip Unity build and reuse $BUNDLE_NAME
 #   SKIP_DOTNET      If set, skip dotnet build and reuse $BUNDLE_NAME
 #   GH               Path to gh CLI (default: gh on $PATH)
-#   VERSION_BASE     Version base for auto-increment (default: v6.0.0-linux)
+#   VERSION_BASE     Version base for auto-increment (default: v6.2.0-linux)
 #
 # Required tools: bash, git, zip, dotnet, awk, sed. For --release: gh (authenticated).
 
@@ -26,11 +25,10 @@ set -euo pipefail
 # ---------- Defaults ----------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-UNITY_PATH="${UNITY_PATH:-/home/davidscann/Unity/Hub/Editor/6000.3.19f1/Editor/Unity}"
+UNITY_PATH="${UNITY_PATH:-/home/davidscann/Unity/Hub/Editor/6000.7.0b11/Editor/Unity}"
 DOTNET_PATH="${DOTNET_PATH:-dotnet}"
 EDITOR_REPO="${EDITOR_REPO:-$(cd "$REPO_ROOT/.." && pwd)/MajdataEdit-Neo-Linux}"
-VERSION_BASE="${VERSION_BASE:-v6.0.0-linux}"
-IL2CPP_CONFIG="${IL2CPP_CONFIG:-release}"
+VERSION_BASE="${VERSION_BASE:-v6.2.0-linux}"
 GH_BIN="${GH:-gh}"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
 
@@ -78,7 +76,7 @@ kill_strays() {
     fi
   done
 }
-kill_strays
+[[ $DO_DRY_RUN -eq 1 ]] || kill_strays
 
 # Run only if not in dry-run mode (for [[ -f ... ]] checks)
 check() {
@@ -104,7 +102,7 @@ if [[ -n "$EXPLICIT_VERSION" ]]; then
   VERSION="$EXPLICIT_VERSION"
 else
   if [[ $DO_RELEASE -eq 1 ]]; then
-    # Auto-increment: find latest v6.0.0-linux.* tag, increment
+    # Auto-increment: find latest v6.2.0-linux.* tag, increment
     LATEST="$(git tag --list "${VERSION_BASE}.*" --sort=-version:refname | head -n 1)"
     if [[ -z "$LATEST" ]]; then
       VERSION="${VERSION_BASE}.1"
@@ -132,7 +130,7 @@ log "Zip:        $ZIP_PATH"
 log "Repo:       $REPO_ROOT"
 log "Editor:     $EDITOR_REPO"
 log "Unity:      $UNITY_PATH"
-log "IL2CPP:     $IL2CPP_CONFIG"
+log "Backend:    CoreCLR"
 log "Mode:       $([[ $DO_RELEASE -eq 1 ]] && echo 'release' || echo 'build only')$([[ $DO_DRY_RUN -eq 1 ]] && echo ' (dry-run)')"
 
 # ---------- 1. Clean dist + bundle ----------
@@ -141,7 +139,7 @@ run "mkdir -p '$BUNDLE_DIR' '$DIST_DIR'"
 
 # ---------- 2. Build Unity Linux player ----------
 if [[ -z "${SKIP_UNITY:-}" ]]; then
-  log "Building Unity player (this takes ~6 min with IL2CPP=$IL2CPP_CONFIG)..."
+  log "Building Unity player (CoreCLR)..."
   [[ -x "$UNITY_PATH" ]] || die "Unity not found or not executable: $UNITY_PATH"
 
   UNITY_BUILD_DIR="$REPO_ROOT/build/Linux"
@@ -214,16 +212,14 @@ run "rsync -a --exclude='*.pdb' \
 #     from its own directory (TrackReader.cs: Bass.PluginLoad("libbassopus"))
 #   - MajdataViewX_Data/Plugins/AnyCPU/: the Unity player's BASS
 for basslib in libbass.so libbassopus.so; do
-  if check "[[ -f '$BUNDLE_DIR/MajdataViewX_Data/Plugins/AnyCPU/$basslib' ]]"; then
-    log "$basslib in Plugins/AnyCPU/ ✓"
-    run "cp -a '$BUNDLE_DIR/MajdataViewX_Data/Plugins/AnyCPU/$basslib' '$BUNDLE_DIR/$basslib'"
-    log "$basslib copied to bundle root for the editor ✓"
-  elif check "[[ -f '$BUNDLE_DIR/$basslib' ]]"; then
-    log "$basslib already at bundle root ✓"
+  if [[ $DO_DRY_RUN -eq 1 ]]; then
+    # The simulated copy above has not created the bundle yet.
+    basspath="$BUNDLE_DIR/MajdataViewX_Data/Plugins/AnyCPU/$basslib"
   else
-    warn "$basslib not found — BASS will be missing at bundle root"
-    warn "Place it at: $BUNDLE_DIR/MajdataViewX_Data/Plugins/AnyCPU/$basslib"
+    basspath="$(find "$BUNDLE_DIR/MajdataViewX_Data/Plugins" -type f -name "$basslib" -print -quit)"
+    [[ -n "$basspath" ]] || die "Missing native library in Unity player: $basslib"
   fi
+  run "cp -a '$basspath' '$BUNDLE_DIR/$basslib'"
 done
 
 # 4d. Copy bundled assets (Skin + SFX) from the editor's BinaryAssets submodule
@@ -254,8 +250,9 @@ $VERSION
 Built:    $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Repo:     $(git -C "$REPO_ROOT" config --get remote.origin.url)
 Commit:   $(git -C "$REPO_ROOT" rev-parse HEAD)
-Unity:    $(basename "$(dirname "$UNITY_PATH")")
-IL2CPP:   $IL2CPP_CONFIG
+Unity:    $(basename "$(dirname "$(dirname "$UNITY_PATH")")")
+Editor:   $(git -C "$EDITOR_REPO" rev-parse HEAD)
+Backend:  CoreCLR
 EOF
 fi
 
@@ -273,6 +270,8 @@ fi
 
 # ---------- 6. Tag + push + release ----------
 if [[ $DO_RELEASE -eq 1 ]]; then
+  log "Running automated release validation..."
+  run "'$SCRIPT_DIR/validate-linux.sh'"
   log "Creating tag $VERSION..."
   run "git tag -a '$VERSION' -m 'Linux port $VERSION
 
@@ -285,7 +284,7 @@ Commit: $(git rev-parse HEAD)' HEAD"
 
 Tag: \`$VERSION\`
 Commit: \`$(git rev-parse --short HEAD)\`
-IL2CPP config: \`$IL2CPP_CONFIG\`
+Backend: CoreCLR
 
 ### Run
 \`\`\`bash
@@ -300,11 +299,16 @@ cd $BUNDLE_NAME
 - X11 or Wayland session (or Xvfb for headless)
 
 Built automatically by \`scripts/build-linux.sh\`."
+  # Notes go through a file: run() evals its arguments, so backticks in the
+  # notes would be executed as command substitutions otherwise.
+  NOTES_FILE="$(mktemp)"
+  printf '%s\n' "$RELEASE_NOTES" > "$NOTES_FILE"
   run "'$GH_BIN' release create '$VERSION' \
     --repo '$(git -C "$REPO_ROOT" config --get remote.origin.url | sed 's|.*github.com[:/]||;s|\.git$||')' \
     --title 'MajdataX Linux $VERSION' \
-    --notes \"$RELEASE_NOTES\" \
+    --notes-file '$NOTES_FILE' \
     '$ZIP_PATH#${BUNDLE_NAME}.zip'"
+  rm -f "$NOTES_FILE"
 
   log "Release published: $VERSION"
 else

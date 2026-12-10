@@ -27,12 +27,21 @@ namespace MajdataViewX.Notes.NoteDatas
 
         public bool isFolded;
 
+        // SV-mapped head/end times, baked once at load (see RebakeFakeTimes).
+        public float fakeTime;
+        public float fakeEndTime;
+
         public bool isEnd;
         public float2 centerPos;
 
         public float wholeDuration;
         public float moveDuration;
         public float displayDuration;
+
+        // TouchSpeed value the cached durations above were built from.
+        // TouchSpeed is live-adjustable mid-song (settings window), so the
+        // job re-bakes on change instead of math.pow per frame.
+        public float bakedTouchSpeed;
 
         public float fanAlpha;
         public float maskProgress;
@@ -74,6 +83,7 @@ namespace MajdataViewX.Notes.NoteDatas
             wholeDuration = 3.209385682f * math.pow(speed, -0.9549621752f);
             moveDuration = 0.8f * wholeDuration;
             displayDuration = 0.2f * wholeDuration;
+            bakedTouchSpeed = NoteHelper.Settings.TouchSpeed;
 
             centerPos = MajPos.GetAreaPos(sensor);
 

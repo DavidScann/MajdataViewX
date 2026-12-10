@@ -16,6 +16,9 @@ namespace MajdataViewX.Notes.Updaters
     public unsafe struct EachLineUpdateJob : IJobParallelFor
     {
         public NativeArray<EachLineData> eachLines;
+        // Active-window begin: scheduled over [BeginIndex, BeginIndex + count).
+        // Data access and sort tie-breakers use the global index (g).
+        public int BeginIndex;
 
         [NativeDisableParallelForRestriction]
         public NativeArray<LineRenderData> eachLinesRender;
@@ -24,11 +27,12 @@ namespace MajdataViewX.Notes.Updaters
 
         public void Execute(int index)
         {
-            ref var el = ref eachLines.ElementRef(index);
+            var g = index + BeginIndex;
+            ref var el = ref eachLines.ElementRef(g);
             if (el.isEnd && TimeData.IsStart) return;
 
             var timing = el.usingSV
-                ? TimeData.FakeNoteTime - TimeData.GetPositionAtTime(el.time)
+                ? TimeData.FakeNoteTime - el.fakeTime
                 : TimeData.NoteTime - el.time;
 
             if (timing >= 0)
@@ -46,7 +50,7 @@ namespace MajdataViewX.Notes.Updaters
 
             // sortTime (30 bits): [19 bits: time (87 mins wrap)] + [11 bits: index tie-breaker (2048 wrap)]
             var timePart = ((uint)math.max(0f, el.time * 100f)) & 0x7FFFF;
-            var sortTime = ((timePart << 11) | (uint)(index & 0x7FF)) & 0x3FFFFFFF;
+            var sortTime = ((timePart << 11) | (uint)(g & 0x7FF)) & 0x3FFFFFFF;
 
             var idx = Interlocked.Increment(ref *EachLinesWriteCountPtr) - 1;
             eachLinesRender[idx] = new LineRenderData
@@ -55,6 +59,7 @@ namespace MajdataViewX.Notes.Updaters
                 scale = clampedDistance / 4.8f,
                 spriteId = el.lineSprite,
                 sort = sortTime,
+                foldedCount = 1,   // eachLine 不去重渲染，恒为单层
             };
         }
     }

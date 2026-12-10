@@ -25,6 +25,7 @@ namespace MajdataViewX.Managers
         private static readonly int BGreatHash = Animator.StringToHash("bGreat");
         private static readonly int BGoodHash = Animator.StringToHash("bGood");
         private static readonly int FireHash = Animator.StringToHash("fire");
+        private static readonly int HoldColorID = Shader.PropertyToID("_Color");
 
         [SerializeField] 
         private GameObject effectPrefab = null!;
@@ -35,7 +36,11 @@ namespace MajdataViewX.Managers
         private readonly Animator[] _tapAnimators = new Animator[EFFECT_COUNT];
 
         private readonly GameObject[] _holdEffects = new GameObject[EFFECT_COUNT];
-        private readonly Material[] _holdMaterials = new Material[EFFECT_COUNT];
+        private readonly ParticleSystemRenderer[] _holdRenderers = new ParticleSystemRenderer[EFFECT_COUNT];
+        private readonly bool[] _holdActive = new bool[EFFECT_COUNT];
+        private readonly Color[] _lastHoldingColor = new Color[EFFECT_COUNT];
+        private readonly bool[] _hasHoldingColor = new bool[EFFECT_COUNT];
+        private MaterialPropertyBlock _holdMpb = null!;
 
         private readonly GameObject[] _touchEffects = new GameObject[EFFECT_COUNT];
         private readonly Animator[] _touchAnimators = new Animator[EFFECT_COUNT];
@@ -62,6 +67,7 @@ namespace MajdataViewX.Managers
         private void Awake()
         {
             _effectManager = this;
+            _holdMpb = new MaterialPropertyBlock();
         }
 
         private void Start()
@@ -96,7 +102,7 @@ namespace MajdataViewX.Managers
                 if (i > 7) tapEffect.SetActive(false); // touch 部分的不要了 
 
                 _holdEffects[i] = effect.transform.GetChild(1).gameObject;
-                _holdMaterials[i] = _holdEffects[i].GetComponent<ParticleSystemRenderer>().material;
+                _holdRenderers[i] = _holdEffects[i].GetComponent<ParticleSystemRenderer>();
                 _holdEffects[i].SetActive(false);
 
                 _touchEffects[i] = effect.transform.GetChild(2).gameObject;
@@ -144,10 +150,17 @@ namespace MajdataViewX.Managers
                     }
                 }
 
-                _holdEffects[i].SetActive(req.HasHolding);
-                if (req.HasHolding)
+                if (_holdActive[i] != req.HasHolding)
                 {
-                    _holdMaterials[i].SetColor("_Color", req.HoldingColor);
+                    _holdActive[i] = req.HasHolding;
+                    _holdEffects[i].SetActive(req.HasHolding);
+                }
+                if (req.HasHolding && (!_hasHoldingColor[i] || _lastHoldingColor[i] != req.HoldingColor))
+                {
+                    _hasHoldingColor[i] = true;
+                    _lastHoldingColor[i] = req.HoldingColor;
+                    _holdMpb.SetColor(HoldColorID, req.HoldingColor);
+                    _holdRenderers[i].SetPropertyBlock(_holdMpb);
                 }
             }
 

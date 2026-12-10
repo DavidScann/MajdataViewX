@@ -9,6 +9,7 @@ using ManagedBass;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using MajdataViewX.Utils;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -40,6 +41,13 @@ namespace MajdataViewX.Managers
         // answer SFX gen
         private readonly List<AnswerTimingPoint> _answerTimingPoints = new();
         private readonly object _answerSfxLock = new();
+        // First index in _answerTimingPoints not yet fired. The list is kept
+        // time-ordered (see GenerateAnswerSFX) and NoteTime is monotonic
+        // within a play, so each poll only advances this cursor instead of
+        // scanning the full list; ResetAnswerSFX repositions it on seek.
+        private int _answerSfxCursor;
+        // Mirrors MajVolumeSetting.Answer (0.9 default); 0 mutes the answers.
+        private float _answerVolume = 0.9f;
         // note SFX
         // DO NOT USE THIS WHEN PLAY STARTED, MAY CAUSE AtomicSafetyHandle Exception, WE DONT CARE THIS
         public NativeArray<bool> noteSfxPlaybackRequests = new(SFX_COUNT, Allocator.Persistent);
@@ -49,21 +57,25 @@ namespace MajdataViewX.Managers
         private readonly List<AudioSample> _noteSfx = new(SFX_COUNT);
 
         //for recording
-        private List<float[]> noteSfxSamplesData = new(SFX_COUNT);
-        private NativeArray<float> recordingBuffer;
-        private int recordingSampleCount;
-        private int recordingPreviousTouchHoldCount;
-        private float recordingInitialAudioTime;
-        private float recordingSpeed = 1f;
-        private float recordingInitialNoteTime;
-        private int[][] sfxPlayPointers = new int[SFX_COUNT][]; //-1 is not playing
+        private readonly List<float[]> _noteSfxSamplesData = new(SFX_COUNT);
+        private NativeArray<float> _recordingBuffer;
+        private int _recordingSampleCount;
+        private int _recordingPreviousTouchHoldCount;
+        private double _recordingInitialAudioTime;
+        private double _recordingInitialNoteTime;
+        private float _recordingSpeed = 1f;
+        private readonly int[][] _sfxPlayPointers = new int[SFX_COUNT][]; //-1 is not playing
 
         /// <summary>
         /// 只用于调整音频的延迟，视频/note/时间轴显示均不变化
         /// </summary>
         public double GlobalAudioOffset { get; private set; }
+        /// <summary>
+        /// Note的起始时间
+        /// </summary>
+        public double NoteOffset { get; set; }
 
-        public const int SAMPLERATE = 44100;
+        public const int SAMPLE_RATE = 44100;
         public const int CHANNELS = 2;
 
         public const float TRACK_ANSWER_PLAYBACK_OFFSET_SEC = (16.66666f * 1) / 1000;
@@ -85,39 +97,21 @@ namespace MajdataViewX.Managers
         public const int TRACK_START = 14;
         public const int ALL_PERFECT = 15;
 
-        private bool waitingForTrackAudioStart;
-        public bool IsShowingSongDetail => _timeProvider.AudioTime <= recordingInitialAudioTime + TimeProvider.SONG_DETAIL_OFFSET;
-
-        private bool isInited;
+        private bool _waitingForTrackAudioStart;
+        private bool IsShowingSongDetail => _timeProvider.AudioTime <= _recordingInitialAudioTime + TimeProvider.SONG_DETAIL_OFFSET;
 
         public int ActiveTouchHoldCount { get; set; }
         private int _prevActiveTouchHoldCount;
+
+
+        private readonly bool _isInitialized;
 
         public unsafe AudioManager()
         {
             _audioManager = this;
             SfxRequestsPtr = (bool*)noteSfxPlaybackRequests.GetUnsafePtr();
-#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
-            // ManagedBASS on Linux requires the full filename including ".so".
-            Bass.PluginLoad("libbassopus.so");
-#elif UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-            // Opus support on Windows. The plugin ships next to bass.dll in
-            // MajdataViewX_Data/Plugins/x86_64/ and is resolved via the
-            // application base directory so it loads regardless of the
-            // process working directory.
-            var bassopusPath = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "MajdataViewX_Data",
-                "Plugins",
-                "x86_64",
-                "bassopus.dll");
-            if (File.Exists(bassopusPath))
-                Bass.PluginLoad(bassopusPath);
-            else
-                Debug.LogWarning(
-                    $"bassopus.dll not found at {bassopusPath}; Opus tracks may not decode.");
-#endif
-            Bass.Init(-1, SAMPLERATE);
+            Bass.Init(-1, SAMPLE_RATE);
+
 
             //Note SFX
             var sfxPath = MajEnv.GetPath("SFX");
@@ -165,21 +159,22 @@ namespace MajdataViewX.Managers
                     _ => 1
                 };
                 var sample = new AudioSample(path, maxNoOfPlaybacks) { SampleType = type };
-                sfxPlayPointers[sfxIndex] = new int[maxNoOfPlaybacks];
+                _sfxPlayPointers[sfxIndex] = new int[maxNoOfPlaybacks];
                 sfxIndex++;
 
                 _noteSfx.Add(sample);
 
                 //data
-                noteSfxSamplesData.Add(GetSampleDataFromFile(path));
+                _noteSfxSamplesData.Add(GetSampleDataFromFile(path));
             }
 
-            isInited = true;
+            _isInitialized = true;
         }
 
         public void Setting(double globalAudioOffset, MajVolumeSetting v)
         {
             GlobalAudioOffset = globalAudioOffset;
+            _answerVolume = v.Answer;
 
             foreach (var sample in _noteSfx)
                 sample.Volume = sample.SampleType switch
@@ -202,34 +197,37 @@ namespace MajdataViewX.Managers
         {
             lock (_answerSfxLock)
             {
-                for (var i = 0; i < _answerTimingPoints.Count; i++)
+                var thisFrameSec = _timeProvider.NoteTime;
+                while (_answerSfxCursor < _answerTimingPoints.Count)
                 {
-                    var timing = _answerTimingPoints[i];
-
-                    if (timing.IsPlayed) continue;
-
-                    var thisFrameSec = _timeProvider.NoteTime;
-
-                    var delta = thisFrameSec - (timing.Timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC);
-                    if (delta > 0)
+                    var timing = _answerTimingPoints[_answerSfxCursor];
+                    if (timing.IsPlayed)
                     {
-                        if (timing.IsClock) SfxRequestsPtr[ANSWER_CLOCK] = true;
-                        else SfxRequestsPtr[ANSWER] = true;
-
-                        timing.IsPlayed = true;
+                        _answerSfxCursor++;
+                        continue;
                     }
+                    var delta = thisFrameSec - (timing.Timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC);
+                    if (delta <= 0)
+                        break;
+
+                    if (timing.IsClock) SfxRequestsPtr[ANSWER_CLOCK] = true;
+                    else SfxRequestsPtr[ANSWER] = true;
+
+                    timing.IsPlayed = true;
+                    _answerSfxCursor++;
                 }
             }
         }
 
         public unsafe void OnUpdate()
         {
-            if (!isInited || _timeProvider.IsRecord) return;
+            if (!_isInitialized || _timeProvider.IsRecord) return;
 
-            if ((++_dbgOnUpdateCount & 1023) == 0)
+            if (DevLogs && (++_dbgOnUpdateCount & 1023) == 0)
                 Debug.Log($"[dbg][audio] thread alive");
 
             // 预览时不要有声音
+
             if (_timeProvider.IsStart)
                 UpdateAnswerSfx();
 
@@ -315,6 +313,7 @@ namespace MajdataViewX.Managers
         {
             _trackSample?.Dispose();
             _trackSample = null;
+            _trackSampleData = null;
             noteSfxPlaybackRequests.Dispose();
             ReleaseRecordingAudio();
             Bass.Stop();
@@ -344,7 +343,7 @@ namespace MajdataViewX.Managers
             _trackSample.Speed = _timeProvider.CurrentSpeed;
             _trackSample.Volume = _trackSampleVolume;
 
-            waitingForTrackAudioStart = true;
+            _waitingForTrackAudioStart = true;
             WaitForTrackAudioStart().Forget();
 
             async UniTask WaitForTrackAudioStart()
@@ -352,43 +351,33 @@ namespace MajdataViewX.Managers
                 var offset = TRACK_ANSWER_PLAYBACK_OFFSET_SEC + GlobalAudioOffset;
                 while (_timeProvider.AudioTime - offset < 0)
                 {
-                    if (waitingForTrackAudioStart == false) return; //canceled
+                    if (_waitingForTrackAudioStart == false) return; //canceled
                     await UniTask.Yield();
                 }
 
                 _trackSample!.Play();
                 _trackSample!.CurrentSec = _timeProvider.AudioTime - offset;
-                waitingForTrackAudioStart = false;
+                _waitingForTrackAudioStart = false;
             }
         }
 
-        public void PauseTrack() => _trackSample?.Pause();
 
-        public void StopTrack()
+        public void PauseTrack()
         {
-            waitingForTrackAudioStart = false;
-            _trackSample?.Stop();
+            _waitingForTrackAudioStart = false;
+            _trackSample?.Pause();
         }
 
-        //for pause resume
         public void PauseTouchHoldSound()
         {
-            if (_prevActiveTouchHoldCount > 0)
-                _noteSfx[TOUCHHOLD].Pause(); //seen as still playing
-        }
-        public void ResumeTouchHoldSound()
-        {
-            if (_prevActiveTouchHoldCount > 0)
-                _noteSfx[TOUCHHOLD].Play();
+            if (_prevActiveTouchHoldCount > 0) _noteSfx[TOUCHHOLD].Pause();
         }
 
         public unsafe void ResetState()
         {
-            StopTrack();
-            // 释放上一曲的音频资源：Bass非托管流立即释放，PCM大数组脱离引用以便GC回收
-            _trackSample?.Dispose();
-            _trackSample = null;
-            _trackSampleData = null;
+            _waitingForTrackAudioStart = false;
+            _trackSample?.Pause();
+            // 不释放上一曲的音频资源，下次load时自然会被释放
             //StopTouchHoldSound();
             //SfxRequestsPtr[TOUCHHOLD] = false;
             ActiveTouchHoldCount = 0;
@@ -402,12 +391,28 @@ namespace MajdataViewX.Managers
 
         //Sfx control
 
+        /// <summary>True when the answer volume silences their playback.</summary>
+        public bool IsAnswerMuted => _answerVolume <= 0f;
+
         public void GenerateAnswerSFX(SimaiChart chart, int clockCount = 0)
         {
+            // Muted answers: clear instead of building and sorting the timing
+            // list; PlayManager.Setting regenerates when the volume returns.
+            if (IsAnswerMuted)
+            {
+                lock (_answerSfxLock)
+                {
+                    _answerTimingPoints.Clear();
+                    _answerSfxCursor = 0;
+                }
+                return;
+            }
+
             //Generate ClockSounds
             if (chart.Timings.IsEmpty)
             {
                 _answerTimingPoints.Clear();
+                _answerSfxCursor = 0;
                 return;
             }
             var firstBpm = chart.Timings[0].Bpm;
@@ -435,7 +440,7 @@ namespace MajdataViewX.Managers
                 var addedStart = false;
                 var addedEnd = false;
 
-                foreach (var note in timingPoint.Notes)
+                foreach (var note in chart.Notes.Slice((int)timingPoint.NotesFirst, (int)timingPoint.NotesCount))
                 {
                     switch (note.Type)
                     {
@@ -483,42 +488,60 @@ namespace MajdataViewX.Managers
                         lastAddedTime = t;
                     }
                 }
+                // Clocks were appended before answers; merge into one
+                // time-ordered list so the first-unplayed cursor is valid.
+                // Per-point trigger conditions are independent, so the order
+                // change affects nothing else (firing sets shared bool flags,
+                // the recording mixer iterates the whole list regardless).
+                _answerTimingPoints.Sort((a, b) => a.Timing.CompareTo(b.Timing));
+                _answerSfxCursor = 0;
             }
         }
 
         public void ResetAnswerSFX(double ignoreOffset)
         {
-            foreach (var tp in _answerTimingPoints)
+            lock (_answerSfxLock)
             {
-                if (tp.Timing < ignoreOffset) tp.IsPlayed = true;
-                else tp.IsPlayed = false;
+                var cursor = 0;
+                foreach (var tp in _answerTimingPoints)
+                {
+                    if (tp.Timing < ignoreOffset)
+                    {
+                        tp.IsPlayed = true;
+                        cursor++;
+                    }
+                    else tp.IsPlayed = false;
+                }
+                // The list is time-ordered: every played point precedes every
+                // unplayed one, so the cursor is the played-prefix length.
+                _answerSfxCursor = cursor;
             }
         }
 
         //recording control
 
-        public void BeginRecordingAudio(float initialAudioTime, float speed)
+        public void BeginRecordingAudio(double initialAudioTime, float speed)
         {
-            recordingInitialAudioTime = initialAudioTime;
-            recordingSpeed = Math.Max(speed, 0.01f);
-            recordingInitialNoteTime = _timeProvider.NoteTime;
+            _recordingInitialAudioTime = initialAudioTime;
+            _recordingSpeed = Math.Max(speed, 0.01f);
+            _recordingInitialNoteTime = _timeProvider.NoteTime;
             var trackOffset = TRACK_ANSWER_PLAYBACK_OFFSET_SEC;
-            var trackOutputStartTime = trackOffset - recordingInitialAudioTime;
+            var trackOutputStartTime = trackOffset - _recordingInitialAudioTime;
             var leadAndTail = trackOutputStartTime
                 + TimeProvider.SONG_DETAIL_OFFSET
                 + _noteSfx[ALL_PERFECT].Length;
-            var totalLen = _trackSample!.Length / recordingSpeed + leadAndTail; // 留给开头演出和结尾AP音效
-            var size = (int)Math.Ceiling(Math.Max(0.1, totalLen) * SAMPLERATE) * CHANNELS;
-            if (recordingBuffer.IsCreated) recordingBuffer.Dispose();
-            recordingBuffer = new NativeArray<float>(size, Allocator.Persistent, NativeArrayOptions.ClearMemory);
-            recordingSampleCount = size;
-            recordingPreviousTouchHoldCount = 0;
-            for (var i = 0; i < sfxPlayPointers.Length; i++)
+            var totalLen = _trackSample!.Length / _recordingSpeed + leadAndTail; // 留给开头演出和结尾AP音效
+            var size = (int)Math.Ceiling(Math.Max(0.1, totalLen) * SAMPLE_RATE) * CHANNELS;
+            if (_recordingBuffer.IsCreated) _recordingBuffer.Dispose();
+            _recordingBuffer = new NativeArray<float>(size, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+            _recordingSampleCount = size;
+            _recordingPreviousTouchHoldCount = 0;
+            for (var i = 0; i < _sfxPlayPointers.Length; i++)
             {
-                if (sfxPlayPointers[i] != null)
+                if (_sfxPlayPointers[i] != null)
                 {
-                    for (var j = 0; j < sfxPlayPointers[i].Length; j++)
-                        sfxPlayPointers[i][j] = -1; // 初始化指针
+                    for (var j = 0; j < _sfxPlayPointers[i].Length; j++)
+                        _sfxPlayPointers[i][j] = -1; // 初始化指针
                 }
             }
             // 按需加载整首PCM：普通播放模式下 TrackSampleData 保持为null，仅导出模式走到这里
@@ -530,7 +553,7 @@ namespace MajdataViewX.Managers
 
         public unsafe void UpdateRecordingAudioFrame(double frameStartTime, double frameEndTime)
         {
-            if (!recordingBuffer.IsCreated)
+            if (!_recordingBuffer.IsCreated)
                 throw new InvalidOperationException("Recording audio has not been initialized.");
             if (frameEndTime < frameStartTime)
                 throw new ArgumentOutOfRangeException(nameof(frameEndTime));
@@ -550,18 +573,18 @@ namespace MajdataViewX.Managers
                 }
 
                 var currentTouchHoldCount = ActiveTouchHoldCount;
-                if (currentTouchHoldCount > recordingPreviousTouchHoldCount)
+                if (currentTouchHoldCount > _recordingPreviousTouchHoldCount)
                 {
-                    var newVoices = currentTouchHoldCount - recordingPreviousTouchHoldCount;
+                    var newVoices = currentTouchHoldCount - _recordingPreviousTouchHoldCount;
                     for (var i = 0; i < newVoices; i++)
                         TriggerSfxRecording(TOUCHHOLD);
                 }
-                else if (currentTouchHoldCount == 0 && recordingPreviousTouchHoldCount > 0)
+                else if (currentTouchHoldCount == 0 && _recordingPreviousTouchHoldCount > 0)
                 {
                     StopSfxRecording(TOUCHHOLD);
                 }
 
-                recordingPreviousTouchHoldCount = currentTouchHoldCount;
+                _recordingPreviousTouchHoldCount = currentTouchHoldCount;
                 UpdateSfxRecording(
                     (float)(frameEndTime - frameStartTime),
                     (float)frameStartTime);
@@ -571,24 +594,24 @@ namespace MajdataViewX.Managers
 
         public void EndRecordingAudio(float recordingElapsedTime)
         {
-            recordingSampleCount = FinalizeRecordingBuffer(recordingElapsedTime);
+            _recordingSampleCount = FinalizeRecordingBuffer(recordingElapsedTime);
         }
 
         public NativeArray<float> GetRecordingBuffer(out int sampleCount)
         {
-            if (!recordingBuffer.IsCreated)
+            if (!_recordingBuffer.IsCreated)
                 throw new InvalidOperationException("Recording audio has not been initialized.");
 
             // The native muxer copies this data synchronously, so AudioManager keeps
             // ownership and releases the buffer only after video_encoder_free returns.
-            sampleCount = recordingSampleCount;
-            return recordingBuffer;
+            sampleCount = _recordingSampleCount;
+            return _recordingBuffer;
         }
 
         private void TriggerSfxRecording(int index)
         {
-            if (index < 0 || index >= noteSfxSamplesData.Count) return;
-            var pointers = sfxPlayPointers[index];
+            if (index < 0 || index >= _noteSfxSamplesData.Count) return;
+            var pointers = _sfxPlayPointers[index];
             if (pointers == null || pointers.Length == 0) return;
 
             var bestIdx = 0;
@@ -610,8 +633,8 @@ namespace MajdataViewX.Managers
         }
         private void StopSfxRecording(int index)
         {
-            if (index < 0 || index >= noteSfxSamplesData.Count) return;
-            var pointers = sfxPlayPointers[index];
+            if (index < 0 || index >= _noteSfxSamplesData.Count) return;
+            var pointers = _sfxPlayPointers[index];
             if (pointers != null)
             {
                 for (var i = 0; i < pointers.Length; i++)
@@ -622,19 +645,19 @@ namespace MajdataViewX.Managers
         private void UpdateSfxRecording(float deltaTime, float recordingElapsedTime)
         {
             // 计算当前帧在 buffer 中的起始采样位置
-            var bufferStartPos = (int)(recordingElapsedTime * SAMPLERATE) * CHANNELS;
+            var bufferStartPos = (int)(recordingElapsedTime * SAMPLE_RATE) * CHANNELS;
             // 这一帧应该写入的采样长度
             // Absolute frame boundaries avoid cumulative rounding gaps at FPS values
             // such as 59, where sampleRate / fps is fractional.
-            var bufferEndPos = (int)((recordingElapsedTime + deltaTime) * SAMPLERATE) * CHANNELS;
+            var bufferEndPos = (int)((recordingElapsedTime + deltaTime) * SAMPLE_RATE) * CHANNELS;
             var samplesToCopy = Math.Max(0, bufferEndPos - bufferStartPos);
 
-            for (var i = 0; i < sfxPlayPointers.Length; i++)
+            for (var i = 0; i < _sfxPlayPointers.Length; i++)
             {
-                if (i == TRACK_START || sfxPlayPointers[i] == null) continue;
+                if (i == TRACK_START || _sfxPlayPointers[i] == null) continue;
 
-                var pointers = sfxPlayPointers[i];
-                var sfxData = noteSfxSamplesData[i];
+                var pointers = _sfxPlayPointers[i];
+                var sfxData = _noteSfxSamplesData[i];
                 var vol = _noteSfx[i].Volume;
 
                 for (var p = 0; p < pointers.Length; p++)
@@ -647,10 +670,10 @@ namespace MajdataViewX.Managers
                         if (sfxIdx < sfxData.Length)
                         {
                             var dstIdx = bufferStartPos + j;
-                            if (dstIdx >= 0 && dstIdx < recordingBuffer.Length)
+                            if (dstIdx >= 0 && dstIdx < _recordingBuffer.Length)
                             {
-                                var mixed = recordingBuffer[dstIdx] + sfxData[sfxIdx] * vol;
-                                recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
+                                var mixed = _recordingBuffer[dstIdx] + sfxData[sfxIdx] * vol;
+                                _recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
                             }
                         }
                         else
@@ -671,12 +694,12 @@ namespace MajdataViewX.Managers
             // Flush remaining playing SFXs and calculate max required time
             var maxTime = recordingElapsedTime;
 
-            var bufferStartPos = (int)(recordingElapsedTime * SAMPLERATE) * CHANNELS;
-            for (var i = 0; i < sfxPlayPointers.Length; i++)
+            var bufferStartPos = (int)(recordingElapsedTime * SAMPLE_RATE) * CHANNELS;
+            for (var i = 0; i < _sfxPlayPointers.Length; i++)
             {
-                if (i == TRACK_START || sfxPlayPointers[i] == null) continue;
-                var pointers = sfxPlayPointers[i];
-                var sfxData = noteSfxSamplesData[i];
+                if (i == TRACK_START || _sfxPlayPointers[i] == null) continue;
+                var pointers = _sfxPlayPointers[i];
+                var sfxData = _noteSfxSamplesData[i];
                 var vol = _noteSfx[i].Volume;
 
                 for (var p = 0; p < pointers.Length; p++)
@@ -684,16 +707,16 @@ namespace MajdataViewX.Managers
                     if (pointers[p] != -1)
                     {
                         var remain = sfxData.Length - pointers[p];
-                        var endTime = recordingElapsedTime + ((float)remain / CHANNELS / SAMPLERATE);
+                        var endTime = recordingElapsedTime + ((float)remain / CHANNELS / SAMPLE_RATE);
                         if (endTime > maxTime) maxTime = endTime;
 
                         for (var j = 0; j < remain; j++)
                         {
                             var dstIdx = bufferStartPos + j;
-                            if (dstIdx >= 0 && dstIdx < recordingBuffer.Length)
+                            if (dstIdx >= 0 && dstIdx < _recordingBuffer.Length)
                             {
-                                var mixed = recordingBuffer[dstIdx] + sfxData[pointers[p] + j] * vol;
-                                recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
+                                var mixed = _recordingBuffer[dstIdx] + sfxData[pointers[p] + j] * vol;
+                                _recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
                             }
                         }
                         pointers[p] = -1;
@@ -701,44 +724,47 @@ namespace MajdataViewX.Managers
                 }
             }
 
-            recordingSampleCount = Math.Min(
-                (int)Math.Ceiling(maxTime * SAMPLERATE) * CHANNELS,
-                recordingBuffer.Length);
-            recordingSampleCount -= recordingSampleCount % CHANNELS;
-            return recordingSampleCount;
+            _recordingSampleCount = Math.Min(
+                (int)Math.Ceiling(maxTime * SAMPLE_RATE) * CHANNELS,
+                _recordingBuffer.Length);
+            _recordingSampleCount -= _recordingSampleCount % CHANNELS;
+            return _recordingSampleCount;
         }
 
         private void MixStaticRecordingAudio()
         {
             // track start
-            var trackStartSampleData = noteSfxSamplesData[TRACK_START];
+            var trackStartSampleData = _noteSfxSamplesData[TRACK_START];
             for (var i = 0; i < trackStartSampleData.Length; i++)
             {
-                if (i < recordingBuffer.Length)
+                if (i < _recordingBuffer.Length)
                 {
-                    var mixed = recordingBuffer[i] + trackStartSampleData[i] * _noteSfx[TRACK_START].Volume;
-                    recordingBuffer[i] = Math.Clamp(mixed, -1.0f, 1.0f);
+                    var mixed = _recordingBuffer[i] + trackStartSampleData[i] * _noteSfx[TRACK_START].Volume;
+                    _recordingBuffer[i] = Math.Clamp(mixed, -1.0f, 1.0f);
                 }
             }
 
-            var trackOffset = TRACK_ANSWER_PLAYBACK_OFFSET_SEC;
-            var initialTrackSec = recordingInitialAudioTime - trackOffset;
+            var initialTrackSec = _recordingInitialAudioTime - TRACK_ANSWER_PLAYBACK_OFFSET_SEC;
 
             // sample-accurate answers
-            var answerData = noteSfxSamplesData[ANSWER];
-            var answerClockData = noteSfxSamplesData[ANSWER_CLOCK];
+            var answerData = _noteSfxSamplesData[ANSWER];
+            var answerClockData = _noteSfxSamplesData[ANSWER_CLOCK];
             var answerVol = _noteSfx[ANSWER].Volume;
             var answerClockVol = _noteSfx[ANSWER_CLOCK].Volume;
 
             foreach (var timing in _answerTimingPoints)
             {
+                // 播放song detail时不要有answer音
+                if (timing.Timing + NoteOffset < initialTrackSec + TimeProvider.SONG_DETAIL_OFFSET)
+                    continue;
+
                 // Mirror the real-time trigger at Update():
                 // NoteTime > timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC.
                 var triggerNoteTime = timing.Timing + TRACK_ANSWER_PLAYBACK_OFFSET_SEC;
-                var exactOutputSec = (triggerNoteTime - recordingInitialNoteTime) / recordingSpeed;
+                var exactOutputSec = (triggerNoteTime - _recordingInitialNoteTime) / _recordingSpeed;
                 if (exactOutputSec < 0) continue;
 
-                var startSample = (int)(exactOutputSec * SAMPLERATE);
+                var startSample = (int)(exactOutputSec * SAMPLE_RATE);
                 var startIdx = startSample * CHANNELS;
 
                 var sfxData = timing.IsClock ? answerClockData : answerData;
@@ -747,20 +773,20 @@ namespace MajdataViewX.Managers
                 for (var i = 0; i < sfxData.Length; i++)
                 {
                     var dstIdx = startIdx + i;
-                    if (dstIdx >= 0 && dstIdx < recordingBuffer.Length)
+                    if (dstIdx >= 0 && dstIdx < _recordingBuffer.Length)
                     {
-                        var mixed = recordingBuffer[dstIdx] + sfxData[i] * vol;
-                        recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
+                        var mixed = _recordingBuffer[dstIdx] + sfxData[i] * vol;
+                        _recordingBuffer[dstIdx] = Math.Clamp(mixed, -1.0f, 1.0f);
                     }
                 }
             }
-            var trackStartFrameCount = (int)((initialTrackSec + TimeProvider.SONG_DETAIL_OFFSET) * SAMPLERATE);
+            var trackStartFrameCount = (int)((initialTrackSec + TimeProvider.SONG_DETAIL_OFFSET) * SAMPLE_RATE);
             var trackFrameCount = _trackSampleData.Length / CHANNELS;
-            var recordingFrameCount = recordingBuffer.Length / CHANNELS;
+            var recordingFrameCount = _recordingBuffer.Length / CHANNELS;
 
             for (var dstFrame = 0; dstFrame < recordingFrameCount; dstFrame++)
             {
-                var srcFrame = (initialTrackSec * SAMPLERATE) + dstFrame * recordingSpeed;
+                var srcFrame = (initialTrackSec * SAMPLE_RATE) + dstFrame * _recordingSpeed;
                 if (srcFrame < 0 || srcFrame <= trackStartFrameCount) continue;
                 if (srcFrame >= trackFrameCount - 1) break;
 
@@ -772,9 +798,9 @@ namespace MajdataViewX.Managers
 
                 for (var ch = 0; ch < CHANNELS; ch++)
                 {
-                    var sample = Mathf.Lerp(_trackSampleData[srcIdx + ch], _trackSampleData[nextSrcIdx + ch], t);
-                    var mixed = recordingBuffer[dstIdx + ch] + sample * _trackSampleVolume;
-                    recordingBuffer[dstIdx + ch] = Math.Clamp(mixed, -1.0f, 1.0f);
+                    var sample = Mathf.Lerp(_trackSampleData[srcIdx + ch], _trackSampleData[nextSrcIdx + ch], (float)t);
+                    var mixed = _recordingBuffer[dstIdx + ch] + sample * _trackSampleVolume;
+                    _recordingBuffer[dstIdx + ch] = Math.Clamp(mixed, -1.0f, 1.0f);
                 }
             }
 
@@ -782,14 +808,14 @@ namespace MajdataViewX.Managers
 
         public void ReleaseRecordingAudio()
         {
-            if (recordingBuffer.IsCreated) recordingBuffer.Dispose();
-            recordingSampleCount = 0;
-            recordingPreviousTouchHoldCount = 0;
+            if (_recordingBuffer.IsCreated) _recordingBuffer.Dispose();
+            _recordingSampleCount = 0;
+            _recordingPreviousTouchHoldCount = 0;
         }
 
         private float[] GetSampleDataFromFile(string path)
         {
-            var stream = Bass.CreateStream(path, 0, 0, BassFlags.Decode | BassFlags.Float);
+            var stream = BassHelper.CreateStream(path, 0, 0, BassFlags.Decode | BassFlags.Float);
             if (stream == 0) return Array.Empty<float>();
 
             var info = Bass.ChannelGetInfo(stream);
@@ -804,8 +830,8 @@ namespace MajdataViewX.Managers
                 {
                     using var sourceArray = rawData.AsUnsafeNativeArrayScope();
 
-                    var ratio = (float)info.Frequency / SAMPLERATE;
-                    var sourceFrames = rawData.Length / 2;
+                    var ratio = (float)info.Frequency / SAMPLE_RATE;
+                    var sourceFrames = rawData.Length / info.Channels;
                     var targetFrames = (int)(sourceFrames / ratio);
                     var outputArray = new NativeArray<float>(targetFrames * 2, Allocator.TempJob);
 
@@ -814,7 +840,8 @@ namespace MajdataViewX.Managers
                         Source = sourceArray.Array,
                         Output = outputArray,
                         Ratio = ratio,
-                        SrcFrameLimit = (rawData.Length / 2) - 1
+                        SourceChannels = info.Channels,
+                        SrcFrameLimit = sourceFrames - 1
                     }.Schedule(targetFrames, 64, default).Complete();
 
                     var result = outputArray.ToArray();
@@ -845,20 +872,22 @@ namespace MajdataViewX.Managers
             [NativeDisableParallelForRestriction][WriteOnly] public NativeArray<float> Output;
             [ReadOnly] public float Ratio;
             [ReadOnly] public int SrcFrameLimit;
+            [ReadOnly] public int SourceChannels;
 
             public void Execute(int index)
             {
                 var sourceIdx = index * Ratio;
-                var i1 = (int)math.floor(sourceIdx);
+                var i1 = math.min((int)math.floor(sourceIdx), SrcFrameLimit);
                 var i2 = (i1 < SrcFrameLimit) ? i1 + 1 : i1;
 
                 var frac = sourceIdx - i1;
-                var s1 = i1 << 1;
-                var s2 = i2 << 1;
+                var s1 = i1 * SourceChannels;
+                var s2 = i2 * SourceChannels;
+                var right = SourceChannels > 1 ? 1 : 0;
                 var d = index << 1;
 
                 Output[d] = math.lerp(Source[s1], Source[s2], frac);         // 左声道
-                Output[d + 1] = math.lerp(Source[s1 + 1], Source[s2 + 1], frac); // 右声道
+                Output[d + 1] = math.lerp(Source[s1 + right], Source[s2 + right], frac); // 右声道
             }
         }
     }

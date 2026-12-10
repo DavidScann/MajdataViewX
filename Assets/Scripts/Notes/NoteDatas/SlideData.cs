@@ -11,9 +11,38 @@ namespace MajdataViewX.Notes.NoteDatas
     [BurstCompile]
     public struct SlideData
     {
+        // Hot first cache line: early-out and loop-bound fields touched by
+        // every job invocation (TransformUpdate lifecycles, ProcessAreas
+        // queue walks, RenderArrows bounds). Cold load-time constants
+        // (okPose, wifi star constants) sit at the tail. One struct, not
+        // split: the raw SlideData* bindings in `plays` forbid moving memory.
         public float tapTime;
         public float shootTime;
+        public float LastFor;
+        public float hspeed;
+        public readonly float speed => NoteHelper.Settings.TapSpeed * hspeed;
 
+        public int judgeQueueOffset;
+        public unsafe SlideArea* judgeQueue;
+        public int judgeQueueCount;
+        public int judgeQueueLOffset;
+        public unsafe SlideArea* judgeQueueL;
+        public int judgeQueueLCount;
+        public int judgeQueueROffset;
+        public unsafe SlideArea* judgeQueueR;
+        public int judgeQueueRCount;
+        public int slideArrowsOffset;
+        public unsafe SlidePose* slideArrows;
+        // 注意第一个是起点最后一个是终点不需要画箭头
+        public int slideArrowsCount;
+
+        public bool isFolded;
+        public bool isEnd;     // note是否完全结束（slideok消失后）
+        public bool isJudged;  // 是否实际上已被判定
+        public bool isSlideEnd;// 是否表现为已判定（显示slideok和报告判定结果）
+        public int judgeCurrent; //SLide / Wifi Center
+
+        // Warm per-frame state below.
         /// <summary>
         /// 在最后一个区停留的时间
         /// </summary>
@@ -32,10 +61,6 @@ namespace MajdataViewX.Notes.NoteDatas
         public int startPos;
         public int endPos;
 
-        public float LastFor;
-        public float hspeed;
-        public readonly float speed => NoteHelper.Settings.TapSpeed * hspeed;
-
         public bool isEach;
         public bool isEx;
         public bool isBreak;
@@ -45,21 +70,10 @@ namespace MajdataViewX.Notes.NoteDatas
 
         public bool isWifi;
 
-        public bool isFolded;
         public bool hasSlideGuide;
         public bool hasTapGuide;
 
-        public int judgeQueueOffset;
-        public unsafe SlideArea* judgeQueue;
-        public int judgeQueueCount;
-        public int judgeQueueLOffset;
-        public unsafe SlideArea* judgeQueueL;
-        public int judgeQueueLCount;
-        public int judgeQueueROffset;
-        public unsafe SlideArea* judgeQueueR;
-        public int judgeQueueRCount;
         public float Const;
-        public int slideArrowsOffset;
 
         public int unskippable1;
         public int unskippable2;
@@ -67,18 +81,11 @@ namespace MajdataViewX.Notes.NoteDatas
         public SensorType currentOnL;
         public SensorType currentOnR;
 
-        public unsafe SlidePose* slideArrows;
-        // 注意第一个是起点最后一个是终点不需要画箭头
-        public int slideArrowsCount;
         public bool noLastArrow;
         public SlideOkType okType;
-        public SlidePose okPose;
 
         public bool isSoundPlayed;
-        public bool isJudged;  // 是否实际上已被判定
         public JudgeGrade judgeGrade;
-        public bool isSlideEnd;// 是否表现为已判定（显示slideok和报告判定结果）
-        public bool isEnd;     // note是否完全结束（slideok消失后）
 
         //slide
         public NoteSp slideSprite;
@@ -89,17 +96,11 @@ namespace MajdataViewX.Notes.NoteDatas
         public float starAlpha;
         public float starScale;
         public NoteSp starSprite;
-        //FOR WIFI
-        public float2 starPosStart;
-        public float2 starPosConstC; //for wifi only
-        public float2 starPosConstL;
-        public float2 starPosConstR;
 
         public float2 starPos;
         public float2 starPosL;
         public float2 starPosR;
 
-        public int judgeCurrent; //SLide / Wifi Center
         public int judgeL_Current; //Wifi Left
         public int judgeR_Current; //Wifi Right
 
@@ -111,6 +112,14 @@ namespace MajdataViewX.Notes.NoteDatas
         public float judgeTime; //被判定时
         public float slideOKAlpha; // 1->0
         public float brightness;
+
+        // Cold tail: load-time constants, rarely touched per frame.
+        public SlidePose okPose;
+        //FOR WIFI
+        public float2 starPosStart;
+        public float2 starPosConstC; //for wifi only
+        public float2 starPosConstL;
+        public float2 starPosConstR;
 
         public void Init()
         {
@@ -241,16 +250,12 @@ namespace MajdataViewX.Notes.NoteDatas
         }
 
         /// <summary>
-        /// 只比较noteContent未包含的信息：
-        /// tapTime + content->时长 = shootTime/LastFor
-        /// content->slideShape = startPos/endPos/那一大串表示judgeQueue和slideArrows的
+        /// 路径由 SlideParts 与起点比较；此处检查剩余的时间与音符属性。
         /// </summary>
         public readonly bool IsFoldablePropOnly(SlideData other) =>
             tapTime == other.tapTime &&
-            //shootTime == other.shootTime &&
-            //startPos == other.startPos &&
-            //endPos == other.endPos &&
-            //LastFor == other.LastFor &&
+            shootTime == other.shootTime &&
+            LastFor == other.LastFor &&
             speed == other.speed &&
 
             isEach == other.isEach &&

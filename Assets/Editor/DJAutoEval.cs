@@ -26,6 +26,7 @@ using MajdataViewX.Base;
 using MajdataViewX.Managers;
 using MajdataViewX.Notes;
 using MajdataViewX.Notes.NoteDatas;
+using MajdataViewX.Notes.Updaters;
 using MajdataViewX.Notes.SlideUtils;
 using MajdataViewX.Types.Enums;
 using MajdataViewX.Types.Input;
@@ -77,12 +78,15 @@ public static class DJAutoEval
         for (var i = bestIdx + 1; i < lines.Length && !lines[i].TrimStart().StartsWith("&"); i++)
             sb.AppendLine(lines[i]);
 
-        using var chart = SimaiChart.Parse(sb.ToString());
+        var source = Encoding.UTF8.GetBytes(sb.ToString());
+        SimaiChart parsed;
+        fixed (byte* bytes = source) parsed = SimaiChart.Parse(bytes, source.Length);
+        using var chart = parsed;
         var noteCount = 0;
         float lastTime = 0;
         foreach (var timing in chart.Timings)
         {
-            noteCount += timing.Notes.Length;
+            noteCount += (int)timing.NotesCount;
             lastTime = Mathf.Max(lastTime, (float)timing.Time);
         }
         Debug.Log($"[eval] parsed: {chart.Timings.Length} timing points, {noteCount} notes, last={lastTime:F2}s");
@@ -159,19 +163,43 @@ public static class DJAutoEval
             ReportResults = reports.AsParallelWriter(),
         };
 
+        using var arrowOutput = new NativeArray<SimpleRenderData>(Math.Max(4096, slides.Length * 2048), Allocator.Persistent);
+        using var noteOutput = new NativeArray<NotesRenderData>(Math.Max(256, slides.Length * 4), Allocator.Persistent);
+        using var writeCounts = new NativeArray<int>(2, Allocator.Persistent);
+        var slideJob = new SlideUpdateJob
+        {
+            slides = slides.AsArray(), slidesRender = arrowOutput, notesRender = noteOutput,
+            SlidesWriteCountPtr = (int*)writeCounts.GetUnsafePtr(),
+            NotesWriteCountPtr = (int*)writeCounts.GetUnsafePtr() + 1,
+            SfxRequests = (bool*)sfx.GetUnsafePtr(), ReportResults = reports.AsParallelWriter()
+        };
+        void AdvanceSlideFrame(float time, float delta)
+        {
+            MajBurst.TimeData.IsStart = true;
+            MajBurst.TimeData.NoteTime = time;
+            MajBurst.TimeData.deltaTime = delta;
+            *slideJob.SlidesWriteCountPtr = 0;
+            *slideJob.NotesWriteCountPtr = 0;
+            for (var i = 0; i < slides.Length; i++) slideJob.Execute(i);
+        }
+
         // ---- run: simulate render frames at `fps`, sim ticks 240Hz inside ----
+        // Per-frame edge advance (LastActiveDown rollover) mirrors the game's
+        // OnLateUpdate; ShowHand is off in the harness so no visual writes run.
         var dt = 1f / Mathf.Max(fps, 1);
         var tEnd = lastTime + 5f; // tail for window misses
         for (var t = -3f; t < tEnd; t += dt)
         {
-            MajBurst.InputData.BeginHandler(false);
+            MajBurst.InputData.OnLateUpdate();
             sim.Step(t, ctx);
+            AdvanceSlideFrame(t, dt);
         }
         // final frames: flush everything
         for (var t = tEnd; t < tEnd + 0.5f; t += dt)
         {
-            MajBurst.InputData.BeginHandler(false);
+            MajBurst.InputData.OnLateUpdate();
             sim.Step(t, ctx);
+            AdvanceSlideFrame(t, dt);
         }
 
         // ---- dump results ----
@@ -260,13 +288,19 @@ public static class DJAutoEval
 
         int[] byGrade = new int[Enum.GetValues(typeof(JudgeGrade)).Length];
         foreach (var r in reports) byGrade[(int)r.Grade]++;
-        foreach (var s in slides) if (s.isJudged) byGrade[(int)s.judgeGrade]++;
+
         foreach (var g in Enum.GetValues(typeof(JudgeGrade)))
             if (byGrade[(int)g] > 0)
                 Debug.Log($"[eval] grade {g}: {byGrade[(int)g]}");
         Debug.Log($"[eval] simTicks={sim.TotalTicks}");
 
         sfx.Dispose(); fx.Dispose(); reports.Dispose();
+        UnityEngine.Object.DestroyImmediate(nmGo);
+        MajBurst.InputData.Dispose();
+        MajBurst.MultTouchHandler.Dispose();
+        if (GetArg("-strict", "0") == "1" &&
+            (missTap + missHold + missSlide + missTouch + missTH > 0))
+            throw new InvalidOperationException("Autoplay left notes unjudged; see [eval] MISSES.");
         Debug.Log("[eval] DONE");
     }
 }

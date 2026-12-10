@@ -5,6 +5,7 @@ using MajdataViewX.Base;
 using MajdataViewX.Notes;
 using MajdataViewX.Notes.SlideUtils;
 using MajdataViewX.Types.Enums;
+using MajdataViewX.Types.Protocol;
 using MajdataViewX.Types.MajSetting;
 using MajdataViewX.Types.MajWs;
 using Cimai;
@@ -29,6 +30,9 @@ namespace MajdataViewX.Managers
             ErrMsg = _errMsg,
         };
 
+        public static ViewStatus State => _state;
+        public static double Position => _timeProvider?.AudioTime ?? 0;
+
         private static ViewStatus _state = ViewStatus.Idle;
         private static string _errMsg = string.Empty;
 
@@ -46,7 +50,12 @@ namespace MajdataViewX.Managers
         private string _lastLevel = string.Empty;
         private string _lastDesigner = string.Empty;
         private int _lastDifficulty;
+        // Identity of the loaded payload: an Update with the same chart text
+        // and difficulty only refreshes metadata instead of reloading notes.
+        private string _lastChartText = string.Empty;
+        private int _lastClockCount;
         private bool _viewUnloaded;
+        private int _playGeneration;
 
         private SpriteRenderer _bgCover = null!;
         private SpriteRenderer _bgOutsideCover = null!;
@@ -96,16 +105,19 @@ namespace MajdataViewX.Managers
 
 
             SlideTableNeo.InitializeStandardSlideTable();
+            Setting(_setting, new MajVolumeSetting());
         }
 
         private bool CheckIsLoaded() => _audioManager.IsTrackLoaded &&
-                                        _bgManager.IsBgLoaded &&
+                                        _bgManager.IsCoverLoaded &&
                                         _bgManager.IsVideoLoaded;
 
         public async UniTask LoadAsync(string audioPath, string bgPath, string? pvPath)
         {
             while (_state is ViewStatus.Busy)
                 await UniTask.Yield();
+            if (_state is ViewStatus.Playing or ViewStatus.Paused)
+                await StopAsync();
             _state = ViewStatus.Busy;
 
             try
@@ -118,23 +130,23 @@ namespace MajdataViewX.Managers
                 //bg
                 if (File.Exists(bgPath))
                 {
-                    BgManager.HasBg = true;
-                    _bgManager.LoadBg(bgPath);
+                    _bgManager.HasCover = true;
+                    _bgManager.LoadCover(bgPath);
                 }
                 else
                 {
-                    BgManager.HasBg = false;
+                    _bgManager.HasCover = false;
                 }
 
                 //video
                 if (pvPath is not null && File.Exists(pvPath))
                 {
-                    BgManager.HasVideo = true;
+                    _bgManager.HasVideo = true;
                     _bgManager.LoadVideo(pvPath);
                 }
                 else
                 {
-                    BgManager.HasVideo = false;
+                    _bgManager.ClearVideo();
                 }
 
                 _state = ViewStatus.Loaded;
@@ -161,7 +173,16 @@ namespace MajdataViewX.Managers
                 AbsolutePerfect = _setting.AbsolutePerfect,
             };
             //audio
+            var answerWasMuted = _audioManager.IsAnswerMuted;
             _audioManager.Setting(setting.GlobalAudioOffset, volumeSetting);
+            // Muted answers skip the timing point build; a volume change in
+            // either direction must rebuild or clear the stale list. The reset
+            // keeps a mid-play unmute consistent (past answers stay played).
+            if (answerWasMuted != _audioManager.IsAnswerMuted && _chart is { IsDisposed: false })
+            {
+                _audioManager.GenerateAnswerSFX(_chart, _lastClockCount);
+                _audioManager.ResetAnswerSFX(_timeProvider.NoteTime);
+            }
             //simulate
             _inputManager.ShowHand = _setting.ShowHand;
             //counter
@@ -169,7 +190,7 @@ namespace MajdataViewX.Managers
             //bg
             _bgCover.color = new Color(0f, 0f, 0f, _setting.BackgroundDim);
             _bgOutsideCover.color = new Color(0f, 0f, 0f, _setting.BackgroundOutsideDim);
-            _bgManager.resizeBg = _setting.ResizeBg;
+            _bgManager.FullScreenBg = _setting.ResizeBg;
             //fork: Fast/Late judge display + realistic wide-hand DJAuto
             _effectManager.SetDisplayMode(setting.JudgeDisplayMode);
             InputManager.WideHands = _setting.WideHands;
@@ -189,32 +210,89 @@ namespace MajdataViewX.Managers
                 await UniTask.Yield();
 
             var previousState = _state;
-            _state = ViewStatus.Busy;
-            
-            var chart = SimaiChart.Parse(chartText ?? string.Empty);
+            try
+            {
+                _state = ViewStatus.Busy;
 
-            _chart?.Dispose();
-            _chart = chart;
-            _currentOffset = offset;
-            _timeProvider.offset = offset;
-            _lastTitle = title ?? string.Empty;
-            _lastArtist = artist ?? string.Empty;
-            _lastLevel = level ?? string.Empty;
-            _lastDesigner = designer ?? string.Empty;
-            _lastDifficulty = selectedDifficulty;
+                var text = chartText ?? string.Empty;
 
-            //answer
-            _audioManager.GenerateAnswerSFX(chart, clockCount);
+                // The editor pushes an Update after every debounced analysis while
+                // typing (~9/s). When the chart text and difficulty are unchanged
+                // the notes, answer timings and counters already match, so only
+                // refresh the metadata that can still change instead of re-parsing
+                // and rebuilding everything.
+                if (_chart is { IsDisposed: false } &&
+                    text == _lastChartText &&
+                    selectedDifficulty == _lastDifficulty)
+                {
+                    _currentOffset = offset;
+                    _timeProvider.SetOffset(offset);
+                    _audioManager.NoteOffset = offset;
 
-            //counter
-            _objectCounter.ResetLoaded();
-            _objectCounter.CountNoteSum(chart);
-            _objectCounter.ReportMeterBpm(chart);
+                    var newTitle = title ?? string.Empty;
+                    var newArtist = artist ?? string.Empty;
+                    var newLevel = level ?? string.Empty;
+                    var newDesigner = designer ?? string.Empty;
+                    if (newTitle != _lastTitle || newArtist != _lastArtist ||
+                        newLevel != _lastLevel || newDesigner != _lastDesigner)
+                    {
+                        _lastTitle = newTitle;
+                        _lastArtist = newArtist;
+                        _lastLevel = newLevel;
+                        _lastDesigner = newDesigner;
+                        _dataLoader.UpdateMetadata(newTitle, newArtist, newLevel, newDesigner, selectedDifficulty);
+                    }
 
-            await _dataLoader.Load(chart, title, artist, level, designer, selectedDifficulty);
-            _viewUnloaded = false;
+                    if (clockCount != _lastClockCount)
+                    {
+                        _lastClockCount = clockCount;
+                        _audioManager.GenerateAnswerSFX(_chart, clockCount);
+                    }
 
-            _state = previousState;
+                    _state = previousState;
+                    return;
+                }
+
+                var source = System.Text.Encoding.UTF8.GetBytes(text);
+                SimaiChart chart;
+                unsafe
+                {
+                    fixed (byte* data = source)
+                        chart = SimaiChart.Parse(data, source.Length);
+                }
+
+                _chart?.Dispose();
+                _chart = chart;
+                _currentOffset = offset;
+                _timeProvider.SetOffset(offset);
+                _audioManager.NoteOffset = offset;
+                _lastTitle = title ?? string.Empty;
+                _lastArtist = artist ?? string.Empty;
+                _lastLevel = level ?? string.Empty;
+                _lastDesigner = designer ?? string.Empty;
+                _lastDifficulty = selectedDifficulty;
+                _lastChartText = text;
+                _lastClockCount = clockCount;
+
+                //answer
+                _audioManager.GenerateAnswerSFX(chart, clockCount);
+
+                //counter
+                _objectCounter.ResetLoaded();
+                _objectCounter.CountNoteSum(chart);
+                _objectCounter.ReportMeterBpm(text.AsSpan(), chart.Timings);
+
+                await _dataLoader.Load(chart, _lastTitle, _lastArtist, _lastLevel, _lastDesigner, selectedDifficulty);
+                _viewUnloaded = false;
+
+                _state = previousState;
+            }
+            catch (Exception ex)
+            {
+                _errMsg = ex.ToString();
+                _state = ViewStatus.Error;
+                throw;
+            }
         }
 
         /// <summary>
@@ -247,7 +325,7 @@ namespace MajdataViewX.Managers
 
             await _dataLoader.Load(
                 _chart, _lastTitle, _lastArtist, _lastLevel, _lastDesigner, _lastDifficulty);
-            _bgManager.ShowBg();
+            _bgManager.Show();
             _bgCover.color = new Color(0f, 0f, 0f, _setting.BackgroundDim);
             _bgOutsideCover.color = new Color(0f, 0f, 0f, _setting.BackgroundOutsideDim);
         }
@@ -264,6 +342,7 @@ namespace MajdataViewX.Managers
                 return;
 
             var previousState = _state;
+            var playGeneration = ++_playGeneration;
             _state = ViewStatus.Busy;
             try
             {
@@ -291,11 +370,9 @@ namespace MajdataViewX.Managers
                 await EnsureViewLoadedAsync();
 
                 //bg
-                _bgManager.ShowBg();
-                // Async: Linux decodes bg video via the ffmpeg pipe (Unity
-                // VideoPlayer has no H.264 decoder there); elsewhere this
-                // runs the VideoPlayer path.
-                await _bgManager.ShowVideoAsync(_setting.ResizeBg, startAt);
+                _bgManager.Show();
+                // The upstream FFmpeg player provides background video on every desktop platform.
+                _bgManager.FullScreenBg = _setting.ResizeBg;
                 //sfx
                 _audioManager.ResetAnswerSFX(ignoreOffset);
                 //counter
@@ -313,7 +390,7 @@ namespace MajdataViewX.Managers
                     case PlaybackMode.Normal:
                         _allPerfectManager.enabled = false;
 
-                        _timeProvider.SetStartTime(startAt, _currentOffset, speed, playmode);
+                        _timeProvider.SetStartTime(startAt, speed, playmode);
                         _audioManager.PlayTrack();
                         break;
                     case PlaybackMode.IncludeOp:
@@ -322,7 +399,7 @@ namespace MajdataViewX.Managers
                         _bgManager.PlaySongDetail();
                         _audioManager.noteSfxPlaybackRequests[AudioManager.TRACK_START] = true; //track_start
 
-                        _timeProvider.SetStartTime(startAt, _currentOffset, speed, playmode);
+                        _timeProvider.SetStartTime(startAt, speed, playmode);
                         _audioManager.PlayTrack();
                         break;
                     case PlaybackMode.Record:
@@ -340,21 +417,7 @@ namespace MajdataViewX.Managers
                         // loop's own overrun is only a safety net for a
                         // missing/late banner.
                         var recordEndTime = ComputeRecordEndTime();
-                        _screenRecorder.StartRecording(recordPath,
-                            _setting.OutputFps, _setting.ExportQuality,
-                            _setting.ExportWidth, _setting.ExportHeight, _setting.ExportCodec,
-                            recordEndTime,
-                            () =>
-                            {
-                                _timeProvider.SetStartTime(startAt, _currentOffset, speed, playmode, _setting.OutputFps);
-                            }).ContinueWith(() =>
-                        {
-                            _canvasButtons.SetActive(true);
-                            _state = ViewStatus.Loaded;
-                            // The AP finish does not stop the record (it runs
-                            // to the chart end), so report completion here.
-                            _wsServer.SendStopResponse();
-                        }).Forget();
+                        RunRecordingAsync(recordPath, startAt, speed, recordEndTime, playGeneration).Forget();
                         break;
                     case PlaybackMode.Preview:
                         // Handled above (early return).
@@ -374,6 +437,32 @@ namespace MajdataViewX.Managers
             }
         }
 
+        private async UniTask RunRecordingAsync(string path, double startAt, float speed, double endTime, int generation)
+        {
+            // Let PlayAsync finish entering Playing before an encoder can fail synchronously.
+            await UniTask.Yield();
+            if (generation != _playGeneration) return;
+            try
+            {
+                await _screenRecorder.StartRecording(path,
+                    _setting.OutputFps, _setting.ExportQuality,
+                    _setting.ExportWidth, _setting.ExportHeight, _setting.ExportCodec,
+                    endTime,
+                    () => _timeProvider.SetStartTime(startAt, speed, PlaybackMode.Record, _setting.OutputFps));
+            }
+            finally
+            {
+                // A stop or a newer play owns state and controls after it supersedes this recording.
+                if (generation == _playGeneration && this != null)
+                {
+                    _canvasButtons.SetActive(true);
+                    UnloadView();
+                    _state = CheckIsLoaded() ? ViewStatus.Loaded : ViewStatus.Idle;
+                    _wsServer.SendStopResponse();
+                }
+            }
+        }
+
         /// <summary>
         /// Record window end: last note's END plus the All Perfect banner
         /// tail, capped at the audio end. Chart time and AudioTime share the
@@ -390,7 +479,7 @@ namespace MajdataViewX.Managers
                 for (var ti = 0; ti < timings.Length; ti++)
                 {
                     var timing = timings[ti];
-                    var notes = timing.Notes;
+                    var notes = _chart.Notes.Slice((int)timing.NotesFirst, (int)timing.NotesCount);
                     for (var ni = 0; ni < notes.Length; ni++)
                     {
                         var note = notes[ni];
@@ -462,12 +551,14 @@ namespace MajdataViewX.Managers
             if (_state is not (ViewStatus.Playing or ViewStatus.Paused or ViewStatus.Error))
                 return;
 
+            ++_playGeneration;
             _state = ViewStatus.Busy;
             try
             {
                 await UniTask.SwitchToMainThread();
 
                 _screenRecorder.StopRecording();
+                _canvasButtons.SetActive(true);
                 await UniTask.Yield();
 
                 // Default view: unload notes/background/overlay. The chart
@@ -483,8 +574,31 @@ namespace MajdataViewX.Managers
             }
         }
 
+        public async UniTask<bool> ParseAsync(string? content, float offset, string title,
+            string artist, string level, string designer, int difficulty)
+        {
+            await UpdateAsync(content, difficulty, title, artist, level, designer, offset, 4);
+            return State is not ViewStatus.Error;
+        }
+
+        public async UniTask<bool> UnloadAsync()
+        {
+            await StopAsync();
+            if (State is ViewStatus.Error) return false;
+            UnloadView();
+            _chart?.Dispose();
+            _chart = null;
+            _currentOffset = 0;
+            _timeProvider.SetOffset(0);
+            _objectCounter.ResetLoaded();
+            _state = ViewStatus.Idle;
+            return true;
+        }
+
         private void OnDestroy()
         {
+            _chart?.Dispose();
+            _chart = null;
             Volatile.Write(ref _audioManagerThreadRunning, 0);
             if (_audioManagerThread is { IsAlive: true } &&
                 _audioManagerThread != Thread.CurrentThread)
