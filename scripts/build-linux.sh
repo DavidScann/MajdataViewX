@@ -212,8 +212,13 @@ run "rsync -a --exclude='*.pdb' \
 #     from its own directory (TrackReader.cs: Bass.PluginLoad("libbassopus"))
 #   - MajdataViewX_Data/Plugins/AnyCPU/: the Unity player's BASS
 for basslib in libbass.so libbassopus.so; do
-  basspath="$(find "$BUNDLE_DIR/MajdataViewX_Data/Plugins" -type f -name "$basslib" -print -quit)"
-  [[ -n "$basspath" ]] || die "Missing native library in Unity player: $basslib"
+  if [[ $DO_DRY_RUN -eq 1 ]]; then
+    # The simulated copy above has not created the bundle yet.
+    basspath="$BUNDLE_DIR/MajdataViewX_Data/Plugins/AnyCPU/$basslib"
+  else
+    basspath="$(find "$BUNDLE_DIR/MajdataViewX_Data/Plugins" -type f -name "$basslib" -print -quit)"
+    [[ -n "$basspath" ]] || die "Missing native library in Unity player: $basslib"
+  fi
   run "cp -a '$basspath' '$BUNDLE_DIR/$basslib'"
 done
 
