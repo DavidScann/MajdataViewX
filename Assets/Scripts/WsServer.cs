@@ -366,14 +366,22 @@ namespace MajdataViewX
 
         private async UniTask HandleSimaiAsync(SimaiRequest req)
         {
-            var accepted = await _playManager.ParseAsync(
-                req.content,
-                (float)req.offset,
-                req.title,
-                req.artist,
-                req.difficultyValue,
-                req.designer,
-                req.difficultyIndex);
+            var accepted = false;
+            try
+            {
+                accepted = await _playManager.ParseAsync(
+                    req.content,
+                    (float)req.offset,
+                    req.title,
+                    req.artist,
+                    req.difficultyValue,
+                    req.designer,
+                    req.difficultyIndex);
+            }
+            catch (Exception ex)
+            {
+                _wsServer.Error(ex);
+            }
             Reply(new SimaiResponse { accepted = accepted }.ToBytes());
         }
 

@@ -75,6 +75,7 @@ public static class ReleaseValidation
     {
         checks = 0;
         var previousServer = MajCtx._wsServer;
+        var previousPlayer = MajCtx._playManager;
         var host = new GameObject("ProtocolValidation");
         var wsServer = host.AddComponent<WsServer>();
         MajCtx._wsServer = wsServer;
@@ -112,6 +113,19 @@ public static class ReleaseValidation
 
             RoundTrip(new HandshakeRequest { protocolVersion = Properties.ProtocolVersion }.ToBytes(),
                 new HandshakeResponse { accepted = true }.ToBytes(), "Matching handshake");
+
+            // An unavailable playback adapter forces the real handler's error
+            // path without initializing the game or loading media.
+            MajCtx._playManager = null;
+            RoundTrip(new SimaiRequest
+                {
+                    content = "(120){4}1,E", title = "", artist = "",
+                    difficultyValue = "", designer = "", difficultyIndex = 0
+                }.ToBytes(),
+                new SimaiResponse { accepted = false }.ToBytes(), "Failed chart parse");
+            RoundTrip(new HandshakeRequest { protocolVersion = Properties.ProtocolVersion }.ToBytes(),
+                new HandshakeResponse { accepted = true }.ToBytes(), "Session after failed parse");
+
             RoundTrip(new HandshakeRequest { protocolVersion = Properties.ProtocolVersion + 1 }.ToBytes(),
                 new HandshakeResponse { accepted = false }.ToBytes(), "Mismatched handshake");
             Check(SpinWait.SpinUntil(() => !client.IsAlive, 3000), "Mismatched handshake closes connection");
@@ -121,6 +135,7 @@ public static class ReleaseValidation
             server.Stop();
             UnityEngine.Object.DestroyImmediate(host);
             MajCtx._wsServer = previousServer;
+            MajCtx._playManager = previousPlayer;
         }
         Debug.Log($"[protocol-validation] PASS: {checks} WebSocket response checks");
     }
