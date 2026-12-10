@@ -87,5 +87,14 @@ namespace MajdataViewX.Base
 
         public const string PlayheadShmName = "majdata_playhead";
         public static string RecordingDirectory => GetPath("Record");
+
+        public static string PrepareRecordingDirectory() => PrepareRecordingDirectory(MajBase);
+
+        internal static string PrepareRecordingDirectory(string baseDirectory)
+        {
+            var directory = Path.Combine(baseDirectory, "Record");
+            Directory.CreateDirectory(directory);
+            return directory;
+        }
     }
 }

@@ -5,5 +5,17 @@ namespace UnityEngine
     {
         public static void Log(object value) { }
         public static void LogError(object value) => System.Console.Error.WriteLine(value);
+        public static void LogWarning(object value) => System.Console.Error.WriteLine(value);
     }
+
+    public static class Application
+    {
+        public static string dataPath => System.AppContext.BaseDirectory;
+        public static string streamingAssetsPath => System.AppContext.BaseDirectory;
+    }
+
+    public enum RuntimeInitializeLoadType { BeforeSceneLoad }
+
+    [System.AttributeUsage(System.AttributeTargets.Method)]
+    public sealed class RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) : System.Attribute;
 }

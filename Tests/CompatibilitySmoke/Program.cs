@@ -18,6 +18,18 @@ void Check(bool condition, string message)
     checks++;
 }
 
+var recordingRoot = Path.Combine(Path.GetTempPath(), "majdata-record-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var recordingPath = MajdataViewX.Base.MajEnv.PrepareRecordingDirectory(recordingRoot);
+    Check(Directory.Exists(recordingPath), "Fresh installation creates recording directory");
+    var existingRecording = Path.Combine(recordingPath, "existing.mp4");
+    File.WriteAllText(existingRecording, "recording");
+    Check(MajdataViewX.Base.MajEnv.PrepareRecordingDirectory(recordingRoot) == recordingPath &&
+        File.ReadAllText(existingRecording) == "recording", "Existing recordings survive directory preparation");
+}
+finally { if (Directory.Exists(recordingRoot)) Directory.Delete(recordingRoot, true); }
+
 foreach (var json in new[] { "{\"type\":6}", " \r\n\t{\"type\":6}" })
     Check(WireFrame.IsJson(Encoding.UTF8.GetBytes(json)), "Legacy JSON frame classification");
 Check(!WireFrame.IsJson(Array.Empty<byte>()), "Empty frame classification");

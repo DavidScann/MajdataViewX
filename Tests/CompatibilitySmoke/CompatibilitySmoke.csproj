@@ -16,6 +16,7 @@
     <Compile Include="../../Assets/Scripts/Types/Audio/*.cs" />
     <Compile Include="../../Assets/Scripts/Utils/BassHelper.cs" />
     <Compile Include="../../Assets/Scripts/Utils/WireFrame.cs" />
+    <Compile Include="../../Assets/Scripts/Base/MajEnv.cs" />
     <Reference Include="ManagedBass"><HintPath>../../Assets/Packages/ManagedBass.4.0.2/lib/netstandard2.0/ManagedBass.dll</HintPath></Reference>
     <Reference Include="ManagedBass.Opus"><HintPath>../../Assets/Packages/ManagedBass.Opus.4.0.2/lib/netstandard2.0/ManagedBass.Opus.dll</HintPath></Reference>
     <Reference Include="ManagedBass.Aac"><HintPath>../../Assets/Packages/ManagedBass.Aac.4.0.2/lib/netstandard2.0/ManagedBass.Aac.dll</HintPath></Reference>

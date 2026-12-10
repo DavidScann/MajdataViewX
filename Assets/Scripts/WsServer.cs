@@ -394,7 +394,10 @@ namespace MajdataViewX
                     ? PlaybackMode.IncludeOp
                     : PlaybackMode.Normal;
 
-            await _playManager.PlayAsync(mode, req.position, req.speed, MajdataViewX.Base.MajEnv.RecordingDirectory);
+            var recordPath = req.record
+                ? MajdataViewX.Base.MajEnv.PrepareRecordingDirectory()
+                : MajdataViewX.Base.MajEnv.RecordingDirectory;
+            await _playManager.PlayAsync(mode, req.position, req.speed, recordPath);
             var accepted = PlayManager.State == ViewStatus.Playing;
             Reply(new PlayResponse { accepted = accepted }.ToBytes());
         }
