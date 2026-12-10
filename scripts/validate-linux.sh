@@ -24,6 +24,7 @@ run_unity() {
 if [[ "$SECTION" == all || "$SECTION" == compatibility ]]; then
     dotnet test "$EDITOR_REPO/MajdataEdit-Neo.sln" --verbosity minimal
     dotnet run --project "$ROOT/Tests/CompatibilitySmoke/CompatibilitySmoke.csproj"
+    dotnet run --project "$ROOT/Tests/CompatibilitySmoke/CompatibilitySmoke.csproj" -p:DefineConstants=UNITY_ANDROID
 fi
 if [[ "$SECTION" == all || "$SECTION" == protocol ]]; then
     run_unity protocol ReleaseValidation.Protocol

@@ -10,12 +10,16 @@ namespace UnityEngine
 
     public static class Application
     {
-        public static string dataPath => System.AppContext.BaseDirectory;
-        public static string streamingAssetsPath => System.AppContext.BaseDirectory;
+        public static string dataPath { get; set; } = System.AppContext.BaseDirectory;
+        public static string streamingAssetsPath { get; set; } = System.AppContext.BaseDirectory;
+        public static string persistentDataPath { get; set; } = System.AppContext.BaseDirectory;
     }
 
     public enum RuntimeInitializeLoadType { BeforeSceneLoad }
 
     [System.AttributeUsage(System.AttributeTargets.Method)]
-    public sealed class RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) : System.Attribute;
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : System.Attribute
+    {
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) { }
+    }
 }

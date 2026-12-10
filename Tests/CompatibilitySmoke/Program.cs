@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text;
 using Cimai;
 using ManagedBass;
@@ -29,6 +30,63 @@ try
         File.ReadAllText(existingRecording) == "recording", "Existing recordings survive directory preparation");
 }
 finally { if (Directory.Exists(recordingRoot)) Directory.Delete(recordingRoot, true); }
+
+var resourceRoot = Path.Combine(Path.GetTempPath(), "majdata-apk-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(resourceRoot);
+try
+{
+    string CreateArchive(string name, params (string Path, string Content)[] files)
+    {
+        var path = Path.Combine(resourceRoot, name);
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach (var file in files)
+        {
+            using var writer = new StreamWriter(archive.CreateEntry(file.Path).Open());
+            writer.Write(file.Content);
+        }
+        return path;
+    }
+
+    var apk = CreateArchive("base.apk",
+        ("assets/Skin/nested/tap.png", "tap"), ("assets/Skin/nested/tap.png.meta", "meta"),
+        ("assets/SFX/tap.wav", "sound"), ("assets/Other/file", "other"));
+#if UNITY_ANDROID
+    UnityEngine.Application.dataPath = apk;
+    UnityEngine.Application.streamingAssetsPath = "jar:file://" + apk + "!/assets";
+    UnityEngine.Application.persistentDataPath = Path.Combine(resourceRoot, "persistent");
+    typeof(MajdataViewX.Base.MajEnv).GetMethod("InitializeBaseResources",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, null);
+    Check(File.Exists(Path.Combine(UnityEngine.Application.persistentDataPath, "Skin/nested/tap.png")) &&
+        File.Exists(Path.Combine(UnityEngine.Application.persistentDataPath, "SFX/tap.wav")),
+        "Android startup extracts resources from APK into persistent storage");
+#endif
+    var skin = Path.Combine(resourceRoot, "Skin");
+    var sfx = Path.Combine(resourceRoot, "SFX");
+    Check(MajdataViewX.Base.MajEnv.ExtractBaseResource(apk, "Skin", skin) &&
+        File.ReadAllText(Path.Combine(skin, "nested/tap.png")) == "tap", "APK nested skin extraction");
+    Check(!File.Exists(Path.Combine(skin, "nested/tap.png.meta")), "APK extraction skips Unity metadata");
+    Check(MajdataViewX.Base.MajEnv.ExtractBaseResource(apk, "SFX", sfx) &&
+        File.ReadAllText(Path.Combine(sfx, "tap.wav")) == "sound", "APK sound extraction");
+    File.WriteAllText(Path.Combine(sfx, "tap.wav"), "custom");
+    Check(MajdataViewX.Base.MajEnv.ExtractBaseResource(apk, "SFX", sfx) &&
+        File.ReadAllText(Path.Combine(sfx, "tap.wav")) == "custom", "APK extraction preserves custom resources");
+    var missing = Path.Combine(resourceRoot, "Missing");
+    Check(!MajdataViewX.Base.MajEnv.ExtractBaseResource(apk, "Missing", missing) &&
+        !Directory.Exists(missing), "Missing APK resources do not leave an empty installation");
+
+    var invalidApk = CreateArchive("invalid.apk",
+        ("assets/Skin/valid.png", "partial"), ("assets/Skin/../escape", "invalid"));
+    var retry = Path.Combine(resourceRoot, "Retry");
+    var rejected = false;
+    try { MajdataViewX.Base.MajEnv.ExtractBaseResource(invalidApk, "Skin", retry); }
+    catch (InvalidDataException) { rejected = true; }
+    Check(rejected && !Directory.Exists(retry) &&
+        Directory.GetDirectories(resourceRoot, "Retry.tmp-*").Length == 0,
+        "Failed APK extraction cleans partial resources");
+    Check(MajdataViewX.Base.MajEnv.ExtractBaseResource(apk, "Skin", retry),
+        "APK extraction retries after failure");
+}
+finally { Directory.Delete(resourceRoot, true); }
 
 foreach (var json in new[] { "{\"type\":6}", " \r\n\t{\"type\":6}" })
     Check(WireFrame.IsJson(Encoding.UTF8.GetBytes(json)), "Legacy JSON frame classification");

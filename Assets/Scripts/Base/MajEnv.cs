@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using ManagedBass;
@@ -55,6 +56,14 @@ namespace MajdataViewX.Base
             if (Directory.Exists(destination))
                 return;
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            // Android StreamingAssets live under assets/ in the APK/OBB.
+            if (!ExtractBaseResource(Application.dataPath, directoryName, destination))
+            {
+                Debug.LogWarning($"[MajEnv] StreamingAssets 中不存在 {directoryName}，跳过释放");
+                return;
+            }
+#else
             var source = Path.Combine(Application.streamingAssetsPath, directoryName);
             if (!Directory.Exists(source))
             {
@@ -63,7 +72,50 @@ namespace MajdataViewX.Base
             }
 
             CopyDirectory(source, destination);
+#endif
             Debug.Log($"[MajEnv] 已释放基础资源 {directoryName} -> {destination}");
+        }
+
+        internal static bool ExtractBaseResource(string archivePath, string directoryName, string destination)
+        {
+            if (Directory.Exists(destination)) return true;
+
+            var prefix = "assets/" + directoryName + "/";
+            var staging = Path.GetFullPath(destination) + ".tmp-" + Guid.NewGuid().ToString("N");
+            var stagingPrefix = staging + Path.DirectorySeparatorChar;
+            var extracted = false;
+            try
+            {
+                using var archiveStream = File.OpenRead(archivePath);
+                using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read);
+                foreach (var entry in archive.Entries)
+                {
+                    if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) ||
+                        entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
+                        Path.GetExtension(entry.FullName).Equals(".meta", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var relativePath = entry.FullName.Substring(prefix.Length);
+                    var target = Path.GetFullPath(Path.Combine(staging, relativePath));
+                    if (!target.StartsWith(stagingPrefix, StringComparison.Ordinal))
+                        throw new InvalidDataException("Resource entry is outside its directory: " + entry.FullName);
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    using var input = entry.Open();
+                    using var output = File.Create(target);
+                    input.CopyTo(output);
+                    extracted = true;
+                }
+
+                // Publish only a complete resource set, so a failed extraction
+                // can be retried on the next startup.
+                if (extracted) Directory.Move(staging, destination);
+                return extracted;
+            }
+            finally
+            {
+                if (Directory.Exists(staging)) Directory.Delete(staging, true);
+            }
         }
 
         private static void CopyDirectory(string source, string destination)
