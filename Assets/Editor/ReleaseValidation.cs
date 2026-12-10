@@ -1,10 +1,16 @@
 using System;
 using System.Linq;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using Cimai;
+using Cysharp.Threading.Tasks;
 using MajdataPlay.FFmpeg;
 using MajdataViewX.Base;
+using MajdataViewX;
 using MajdataViewX.Managers;
 using MajdataViewX.Types.Protocol;
 using UnityEditor;
@@ -12,6 +18,10 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using Unity.Collections;
 using Unity.Jobs;
+using MajProtocol.Standard;
+using MajProtocol.Standard.Packets;
+using WebSocketSharp;
+using WebSocketSharp.Server;
 
 public static class ReleaseValidation
 {
@@ -59,6 +69,60 @@ public static class ReleaseValidation
         }.Schedule(2, 2).Complete();
         for (var i = 0; i < 4; i++) Check(Math.Abs(stereo[i] - copied[i]) < 0.00001, "Stereo channel separation");
         Debug.Log($"[audio-validation] PASS: {checks} mono/stereo resampling checks");
+    }
+
+    public static void Protocol()
+    {
+        checks = 0;
+        var previousServer = MajCtx._wsServer;
+        var host = new GameObject("ProtocolValidation");
+        var wsServer = host.AddComponent<WsServer>();
+        MajCtx._wsServer = wsServer;
+        var queue = (ConcurrentQueue<(MajdataWsService Session, byte[] Data, bool Legacy)>)
+            typeof(WsServer).GetField("MessageQueue", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(wsServer);
+        var dispatch = typeof(MajdataWsService).GetMethod("DispatchAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+        var replies = new ConcurrentQueue<byte[]>();
+
+        // Bind an available loopback port; exercise the actual WebSocket session
+        // and packet dispatcher without starting the player or loading a chart.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var server = new WebSocketServer(IPAddress.Loopback, port);
+        server.AddWebSocketService<MajdataWsService>(WsServer.Endpoint.SERVICE_PATH);
+        try
+        {
+            server.Start();
+            using var client = new WebSocket($"ws://127.0.0.1:{port}{WsServer.Endpoint.SERVICE_PATH}");
+            client.OnMessage += (_, e) => replies.Enqueue(e.RawData);
+            client.Connect();
+            Check(client.IsAlive, "Protocol client connection");
+
+            void RoundTrip(byte[] request, byte[] expected, string label)
+            {
+                client.Send(request);
+                (MajdataWsService Session, byte[] Data, bool Legacy) pending = default;
+                Check(SpinWait.SpinUntil(() => queue.TryDequeue(out pending), 3000), label + " request queued");
+                ((UniTask)dispatch.Invoke(pending.Session, new object[] { pending.Data })).GetAwaiter().GetResult();
+                byte[] reply = null;
+                Check(SpinWait.SpinUntil(() => replies.TryDequeue(out reply), 3000), label + " response received");
+                Check(reply.SequenceEqual(expected), label + " response packet");
+            }
+
+            RoundTrip(new HandshakeRequest { protocolVersion = Properties.ProtocolVersion }.ToBytes(),
+                new HandshakeResponse { accepted = true }.ToBytes(), "Matching handshake");
+            RoundTrip(new HandshakeRequest { protocolVersion = Properties.ProtocolVersion + 1 }.ToBytes(),
+                new HandshakeResponse { accepted = false }.ToBytes(), "Mismatched handshake");
+            Check(SpinWait.SpinUntil(() => !client.IsAlive, 3000), "Mismatched handshake closes connection");
+        }
+        finally
+        {
+            server.Stop();
+            UnityEngine.Object.DestroyImmediate(host);
+            MajCtx._wsServer = previousServer;
+        }
+        Debug.Log($"[protocol-validation] PASS: {checks} WebSocket response checks");
     }
 
     private static void Validate()

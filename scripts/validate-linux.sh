@@ -8,7 +8,7 @@ EDITOR_REPO="${EDITOR_REPO:-$(dirname "$ROOT")/MajdataEdit-Neo-Linux}"
 LOG_DIR="${VALIDATION_LOG_DIR:-$ROOT/dist/validation}"
 SECTION="${1:-all}"
 mkdir -p "$LOG_DIR"
-case "$SECTION" in all|compatibility|scene|audio|media|autoplay) ;; *) echo "Unknown validation section: $SECTION" >&2; exit 2 ;; esac
+case "$SECTION" in all|compatibility|protocol|scene|audio|media|autoplay) ;; *) echo "Unknown validation section: $SECTION" >&2; exit 2 ;; esac
 run_unity() {
     local label="$1" method="$2"
     shift 2
@@ -24,6 +24,10 @@ run_unity() {
 if [[ "$SECTION" == all || "$SECTION" == compatibility ]]; then
     dotnet test "$EDITOR_REPO/MajdataEdit-Neo.sln" --verbosity minimal
     dotnet run --project "$ROOT/Tests/CompatibilitySmoke/CompatibilitySmoke.csproj"
+fi
+if [[ "$SECTION" == all || "$SECTION" == protocol ]]; then
+    run_unity protocol ReleaseValidation.Protocol
+    grep '\[protocol-validation\] PASS:' "$LOG_DIR/protocol.log"
 fi
 if [[ "$SECTION" == all || "$SECTION" == scene ]]; then
     run_unity scene ReleaseValidation.Run

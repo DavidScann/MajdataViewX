@@ -302,12 +302,11 @@ namespace MajdataViewX
 
         void IMajProtocolServer.OnHandshakeRequestReceived(HandshakeRequest req)
         {
-            // 与示例实现一致：版本一致时不回包（客户端连上即视为成功），
-            // 不匹配才回 accepted = false 并断开。
-            if (req.protocolVersion == Properties.ProtocolVersion) return;
+            var accepted = req.protocolVersion == Properties.ProtocolVersion;
+            Reply(new HandshakeResponse { accepted = accepted }.ToBytes());
+            if (accepted) return;
 
             _wsServer.Error($"protocol version mismatch: client {req.protocolVersion}, server {Properties.ProtocolVersion}");
-            Reply(new HandshakeResponse { accepted = false }.ToBytes());
             try { Context.WebSocket.Close(); }
             catch (Exception ex) { _wsServer.Error(ex); }
         }
